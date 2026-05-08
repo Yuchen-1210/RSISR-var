@@ -51,9 +51,12 @@ def opt_parse(opt_path):
     return opt
 
 class RealESRGAN_degradation(object):
-    def __init__(self, opt_path=f'/home/quyunpeng/VAR/dataloader/params_realesrgan.yml', device='cpu'):
+    def __init__(self, opt_path=None, device='cpu', geometric_augment=True):
+        if opt_path is None:
+            opt_path = os.path.join(cur_path, 'params_realesrgan.yml')
         self.opt = opt_parse(opt_path)
         self.device = device #torch.device('cpu')
+        self.geometric_augment = geometric_augment
         optk = self.opt['kernel_info']       
 
         # blur settings for the first degradation
@@ -105,8 +108,9 @@ class RealESRGAN_degradation(object):
         return img
 
     def random_augment(self, img_gt):
-        # random horizontal flip
-        img_gt, status = augment(img_gt, hflip=True, rotation=False, return_status=True)
+        if self.geometric_augment:
+            # random horizontal flip
+            img_gt, status = augment(img_gt, hflip=True, rotation=False, return_status=True)
         """
         # random color jitter 
         if np.random.uniform() < self.opt['color_jitter_prob']:
@@ -298,5 +302,3 @@ class RealESRGAN_degradation(object):
         img_lq = torch.clamp((out * 255.0).round(), 0, 255) / 255.
 
         return img_gt, img_lq
-
-

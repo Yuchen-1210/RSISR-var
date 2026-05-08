@@ -16,6 +16,7 @@ def build_var(
     num_classes=1000, depth=16, shared_aln=False, attn_l2_norm=True,
     flash_if_available=True, fused_if_available=True,
     init_adaln=0.5, init_adaln_gamma=1e-5, init_head=0.02, init_std=-1,    # init_std < 0: automated
+    use_cac: bool = False, cac_rank: int = 8, use_edge_condition: bool = False,
 ) -> Tuple[VQVAE, VAR_RoPE]:
     heads = depth
     width = depth * 64
@@ -26,7 +27,11 @@ def build_var(
         setattr(clz, 'reset_parameters', lambda self: None)
     
     # build models
-    vae_local = VQVAE(vocab_size=V, z_channels=Cvae, ch=ch, test_mode=True, share_quant_resi=share_quant_resi, v_patch_nums=patch_nums).to(device)
+    vae_local = VQVAE(
+        vocab_size=V, z_channels=Cvae, ch=ch, test_mode=True,
+        share_quant_resi=share_quant_resi, v_patch_nums=patch_nums,
+        use_codebook_lora=use_cac, lora_rank=cac_rank,
+    ).to(device)
     var_wo_ddp = VAR_RoPE(
         vae_local=vae_local,
         num_classes=num_classes, depth=depth, controlnet_depth=controlnet_depth, embed_dim=width, num_heads=heads, drop_rate=0., attn_drop_rate=0., drop_path_rate=dpr,
@@ -34,6 +39,7 @@ def build_var(
         attn_l2_norm=attn_l2_norm,
         patch_nums=patch_nums,
         flash_if_available=flash_if_available, fused_if_available=fused_if_available,
+        use_cac=use_cac, cac_rank=cac_rank, use_edge_condition=use_edge_condition,
     ).to(device)
     var_wo_ddp.init_weights(init_adaln=init_adaln, init_adaln_gamma=init_adaln_gamma, init_head=init_head, init_std=init_std)
 

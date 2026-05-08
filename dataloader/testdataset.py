@@ -7,6 +7,7 @@ from PIL import Image
 from functools import partial
 from torch import nn
 from torchvision import transforms
+from torchvision.datasets.folder import IMG_EXTENSIONS
 from torch.utils import data as data
 import torch.nn.functional as F
 from PIL import ImageFile
@@ -26,19 +27,42 @@ class TestDataset(data.Dataset):
                 random_flip=True,
                 resize_bak=True,
                 convert_image_to="RGB",
+                sr_scale=4,
         ):
         super(TestDataset, self).__init__()
         self.tokenizer = tokenizer
         self.resize_bak = resize_bak
         self.null_text_ratio = null_text_ratio
         self.original_image_ratio = original_image_ratio
+        self.image_size = image_size
+        self.sr_scale = sr_scale
         self.img_preproc = transforms.Compose([
             transforms.ToTensor(),
         ])
-        self.img_paths = []
-        self.img_paths.extend(sorted(glob.glob(f'{pngtxt_dir}/HR/*'))[:])
+        self.img_paths = self._collect_image_paths(pngtxt_dir)
 
-        print(len(self.img_paths))
+        print(f'[TestDataset] {pngtxt_dir}: {len(self.img_paths)} images')
+
+        if len(self.img_paths) == 0:
+            raise RuntimeError(f'No validation images found under {pngtxt_dir}')
+
+    @staticmethod
+    def _collect_image_paths(root):
+        hr_dir = os.path.join(root, 'HR')
+        if os.path.isdir(hr_dir):
+            return sorted(
+                p for p in glob.glob(os.path.join(hr_dir, '*'))
+                if os.path.isfile(p) and p.lower().endswith(IMG_EXTENSIONS)
+            )
+
+        paths = [
+            p for p in glob.glob(os.path.join(root, '**', '*'), recursive=True)
+            if os.path.isfile(p)
+            and p.lower().endswith(IMG_EXTENSIONS)
+            and f'{os.sep}masks_png{os.sep}' not in p
+        ]
+        loveda_paths = [p for p in paths if f'{os.sep}images_png{os.sep}' in p]
+        return sorted(loveda_paths or paths)
 
 
     def tokenize_caption(self, caption):            
@@ -54,21 +78,23 @@ class TestDataset(data.Dataset):
         # load image
         img_path = self.img_paths[index]
         GT_image = Image.open(img_path).convert('RGB')
-        scale = 1.0
-        resolution = round(512 * scale)
+        resolution = self.image_size
         GT_image_t = self.img_preproc(GT_image.resize((resolution, resolution)))
         example["pixel_values"] = GT_image_t.squeeze(0) * 2.0 - 1.0
         example['path'] = img_path
 
-        img_path = self.img_paths[index].replace("/HR/", "/LR/")
-        LR_image_t = Image.open(img_path).convert('RGB')
-        if LR_image_t.size[-1] != resolution:
-            example["conditioning_pixel_values"] = self.img_preproc(LR_image_t.resize((resolution, resolution))).squeeze(0) * 2.0 - 1.0
+        lr_path = self.img_paths[index].replace("/HR/", "/LR/")
+        if lr_path != self.img_paths[index] and os.path.exists(lr_path):
+            LR_image = Image.open(lr_path).convert('RGB')
         else:
-            example["conditioning_pixel_values"] = self.img_preproc(LR_image_t).squeeze(0) * 2.0 - 1.0
+            lr_size = max(1, resolution // self.sr_scale)
+            LR_image = GT_image.resize((resolution, resolution)).resize((lr_size, lr_size), Image.BICUBIC)
+
+        if LR_image.size[-1] != resolution:
+            LR_image = LR_image.resize((resolution, resolution), Image.BICUBIC)
+        example["conditioning_pixel_values"] = self.img_preproc(LR_image).squeeze(0) * 2.0 - 1.0
 
         example["label_B"] = 0
-        fp.close()
     
         return example
 

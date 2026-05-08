@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import DataLoader
 
 import dist
-from utils import arg_util, misc
+from utils import arg_util, experiment_recorder, misc
 from utils.data import build_dataset
 from utils.data_sampler import DistInfiniteBatchSampler, EvalDistributedSampler
 from utils.misc import auto_resume
@@ -78,7 +78,14 @@ def build_everything(args: arg_util.Args):
     if not args.local_debug:
         print(f'[build PT data] ...\n')
         num_classes, dataset_train, dataset_val = build_dataset(
-            args.valid_data_path, final_reso=args.data_load_reso, tokenizer=None, null_text_ratio=0.3, original_image_ratio=0.0,
+            args.valid_data_path,
+            final_reso=args.data_load_reso,
+            tokenizer=None,
+            null_text_ratio=0.3,
+            original_image_ratio=0.0,
+            train_data_path=args.train_data_path,
+            train_neg_data_path=args.train_neg_data_path,
+            degradation_config_path=args.degradation_config_path,
         )
         types = str((type(dataset_train).__name__, type(dataset_val).__name__))
         
@@ -126,11 +133,12 @@ def build_everything(args: arg_util.Args):
         num_classes=1+1, depth=args.depth, shared_aln=args.saln, attn_l2_norm=args.anorm,
         flash_if_available=args.fuse, fused_if_available=args.fuse,
         init_adaln=args.aln, init_adaln_gamma=args.alng, init_head=args.hd, init_std=args.ini,
+        use_cac=args.use_cac, cac_rank=args.cac_rank, use_edge_condition=args.use_edge_condition,
     )
     
     dist.barrier()
     vae_state = torch.load(vae_ckpt, map_location='cpu')['trainer']['vae_local']
-    vae_local.load_state_dict(vae_state, strict=True)
+    vae_local.load_state_dict(vae_state, strict=not args.use_cac)
 
     var_state = torch.load(args.var_pretrain_path, map_location='cpu')["trainer"]["var_wo_ddp"]
     var_wo_ddp = from_pretrained_orig(var_wo_ddp, var_state)
@@ -173,6 +181,8 @@ def build_everything(args: arg_util.Args):
         vae_local=vae_local, var_wo_ddp=var_wo_ddp, var=var, text_encoder = None,
         clip_vision = None, exp_name = args.exp_name,
         var_opt=var_optim, label_smooth=args.ls, wandb_flag = args.wandb_flag,
+        cac_mse_weight=args.cac_mse_weight, cac_edge_weight=args.cac_edge_weight,
+        cac_ltoc_weight=args.cac_ltoc_weight, cac_ltoc_patch_size=args.cac_ltoc_patch_size,
     )
 
     if trainer_state is not None and len(trainer_state):
@@ -192,6 +202,7 @@ def build_everything(args: arg_util.Args):
 
 def main_training():
     args: arg_util.Args = arg_util.init_dist_and_get_args()
+    experiment_recorder.write_startup_record(args)
     if args.local_debug:
         torch.autograd.set_detect_anomaly(True)
     
@@ -204,7 +215,9 @@ def main_training():
     # train
     start_time = time.time()
     best_L_mean, best_L_tail, best_acc_mean, best_acc_tail = 999., 999., -1., -1.
-    best_val_loss_mean, best_val_loss_tail, best_val_acc_mean, best_val_acc_tail = 999, 999, -1, -1
+    best_val_loss_mean, best_val_loss_tail, best_val_total_loss, best_val_acc_mean, best_val_acc_tail = 999, 999, 999, -1, -1
+    best_val_hard_psnr = -1.
+    best_val_ar_psnr = -1.
     
     L_mean, L_tail = -1, -1
     for ep in range(start_ep, args.ep):
@@ -221,6 +234,7 @@ def main_training():
         me.add_meter('tnm', misc.SmoothedValue(window_size=1, fmt='{value:.2f}'))
         [me.add_meter(x, misc.SmoothedValue(fmt='{median:.3f} ({global_avg:.3f})')) for x in ['Lm', 'Lt']]
         [me.add_meter(x, misc.SmoothedValue(fmt='{median:.2f} ({global_avg:.2f})')) for x in ['Accm', 'Acct']]
+        [me.add_meter(x, misc.SmoothedValue(fmt='{median:.4f} ({global_avg:.4f})')) for x in ['Tloss', 'CMSE', 'CEdge', 'CLTOC']]
         header = f'[Ep]: [{ep:4d}/{args.ep}]'
         if ep == start_ep:
             warnings.filterwarnings('ignore', category=DeprecationWarning)
@@ -264,16 +278,58 @@ def main_training():
                 lr = args.cur_lr, wd =args.cur_wd 
             )
             me.update(tlr=max_tlr)
-            if (g_it!=0 and g_it%1000==0) or ((it+1)%iters_train==0 and iters_train>1000):
-                val_loss_mean, val_loss_tail, val_acc_mean, val_acc_tail, tot, cost = trainer.eval_ep(ld_val)
-                best_updated = best_val_loss_tail > val_loss_tail
+            if (g_it != 0 and g_it % 1000 == 0) or ((it + 1) % iters_train == 0):
+                val_loss_mean, val_loss_tail, val_acc_mean, val_acc_tail, val_psnr, val_total_loss, val_cac_mse, val_cac_edge, val_cac_ltoc, tot, cost = trainer.eval_ep(ld_val)
+                best_tail_updated = best_val_loss_tail > val_loss_tail
+                best_total_updated = best_val_total_loss > val_total_loss
+                best_updated = best_total_updated if args.use_cac else best_tail_updated
+                best_hard_psnr_updated = best_val_hard_psnr < val_psnr
                 best_val_loss_mean, best_val_loss_tail = min(best_val_loss_mean, val_loss_mean), min(best_val_loss_tail, val_loss_tail)
+                best_val_total_loss = min(best_val_total_loss, val_total_loss)
                 best_val_acc_mean, best_val_acc_tail = max(best_val_acc_mean, val_acc_mean), max(best_val_acc_tail, val_acc_tail)
-                args.vL_mean, args.vL_tail, args.vacc_mean, args.vacc_tail = val_loss_mean, val_loss_tail, val_acc_mean, val_acc_tail
-                print(f' [*] [ep{ep}]  (val {tot})  Lm: {val_loss_mean:.4f}, Lt: {val_loss_tail:.4f}, Acc m&t: {val_acc_mean:.2f} {val_acc_tail:.2f},  Val cost: {cost:.2f}s')
+                best_val_hard_psnr = max(best_val_hard_psnr, val_psnr)
+                args.vL_mean, args.vL_tail, args.vacc_mean, args.vacc_tail, args.vpsnr = val_loss_mean, val_loss_tail, val_acc_mean, val_acc_tail, val_psnr
+                args.vtotal_loss, args.vcac_mse, args.vcac_edge, args.vcac_ltoc = val_total_loss, val_cac_mse, val_cac_edge, val_cac_ltoc
+                val_ar_psnr = None
+                best_ar_psnr_updated = False
+                if args.val_ar_psnr_limit != 0 and (args.val_ar_psnr_every <= 1 or (ep + 1) % args.val_ar_psnr_every == 0):
+                    val_ar_psnr, ar_tot, ar_cost = trainer.eval_ar_psnr(
+                        ld_val,
+                        limit=args.val_ar_psnr_limit,
+                        cfg=args.val_ar_cfg,
+                        top_k=args.val_ar_top_k,
+                        top_p=args.val_ar_top_p,
+                        seed=args.val_ar_seed,
+                        max_batch_size=args.val_ar_batch_size,
+                    )
+                    args.varpsnr = val_ar_psnr
+                    best_ar_psnr_updated = best_val_ar_psnr < val_ar_psnr
+                    print(f' [*] [ep{ep}]  (AR val {ar_tot})  AR-PSNR: {val_ar_psnr:.4f},  AR Val cost: {ar_cost:.2f}s')
+                print(f' [*] [ep{ep}]  (val {tot})  Lm: {val_loss_mean:.4f}, Lt: {val_loss_tail:.4f}, total: {val_total_loss:.4f}, Acc m&t: {val_acc_mean:.2f} {val_acc_tail:.2f}, hardPSNR: {val_psnr:.4f}, CMSE: {val_cac_mse:.4f}, CEdge: {val_cac_edge:.4f}, CLTOC: {val_cac_ltoc:.4f},  Val cost: {cost:.2f}s')
+                experiment_recorder.append_event(args, "validation", {
+                    "epoch": ep,
+                    "global_iter": g_it,
+                    "val_count": tot,
+                    "val_loss_mean": val_loss_mean,
+                    "val_loss_tail": val_loss_tail,
+                    "val_total_loss": val_total_loss,
+                    "val_acc_mean": val_acc_mean,
+                    "val_acc_tail": val_acc_tail,
+                    "hard_psnr": val_psnr,
+                    "cac_mse": val_cac_mse,
+                    "cac_edge": val_cac_edge,
+                    "cac_ltoc": val_cac_ltoc,
+                    "ar_psnr": val_ar_psnr,
+                    "cost_sec": cost,
+                })
                 if dist.is_local_master():
+                    os.makedirs(args.local_out_dir_path, exist_ok=True)
                     local_out_ckpt = os.path.join(args.local_out_dir_path, 'ar-ckpt-last.pth')
                     local_out_ckpt_best = os.path.join(args.local_out_dir_path, 'ar-ckpt-best.pth')
+                    local_out_ckpt_best_tail = os.path.join(args.local_out_dir_path, 'ar-ckpt-best-tail.pth')
+                    local_out_ckpt_best_total = os.path.join(args.local_out_dir_path, 'ar-ckpt-best-total.pth')
+                    local_out_ckpt_best_hard_psnr = os.path.join(args.local_out_dir_path, 'ar-ckpt-best-hardpsnr.pth')
+                    local_out_ckpt_best_psnr = os.path.join(args.local_out_dir_path, 'ar-ckpt-best-psnr.pth')
                     print(f'[saving ckpt] ...', end='', flush=True)
                     torch.save({
                             'epoch':    ep+1,
@@ -283,9 +339,35 @@ def main_training():
                         }, local_out_ckpt)
                     if best_updated:
                         shutil.copy(local_out_ckpt, local_out_ckpt_best)
-                    print(f'     [saving ckpt](*) finished!  @ {local_out_ckpt_best}', flush=True, clean=True)
+                    if best_tail_updated:
+                        shutil.copy(local_out_ckpt, local_out_ckpt_best_tail)
+                    if best_total_updated:
+                        shutil.copy(local_out_ckpt, local_out_ckpt_best_total)
+                    if best_hard_psnr_updated:
+                        shutil.copy(local_out_ckpt, local_out_ckpt_best_hard_psnr)
+                    if best_ar_psnr_updated:
+                        best_val_ar_psnr = val_ar_psnr
+                        shutil.copy(local_out_ckpt, local_out_ckpt_best_psnr)
+                    experiment_recorder.append_event(args, "checkpoint_saved", {
+                        "epoch": ep,
+                        "global_iter": g_it,
+                        "last": local_out_ckpt,
+                        "best_loss": local_out_ckpt_best if best_updated else None,
+                        "best_tail": local_out_ckpt_best_tail if best_tail_updated else None,
+                        "best_total": local_out_ckpt_best_total if best_total_updated else None,
+                        "best_hard_psnr": local_out_ckpt_best_hard_psnr if best_hard_psnr_updated else None,
+                        "best_ar_psnr": local_out_ckpt_best_psnr if best_ar_psnr_updated else None,
+                    })
+                    print(f'     [saving ckpt](*) finished!  @ {local_out_ckpt_best}, best-tail @ {local_out_ckpt_best_tail}, best-total @ {local_out_ckpt_best_total}, best-hardpsnr @ {local_out_ckpt_best_hard_psnr}, best-psnr @ {local_out_ckpt_best_psnr}', flush=True, clean=True)
                     if args.wandb_flag and dist.is_master():
-                        wandb.log({"val/L_mean": val_loss_mean, "val/L_tail": val_loss_tail, "val/acc_mean": val_acc_mean, "val/acc_tail": val_acc_tail})
+                        wandb_log = {
+                            "val/L_mean": val_loss_mean, "val/L_tail": val_loss_tail, "val/total_loss": val_total_loss,
+                            "val/acc_mean": val_acc_mean, "val/acc_tail": val_acc_tail, "val/hard_psnr": val_psnr,
+                            "val/cac_mse": val_cac_mse, "val/cac_edge": val_cac_edge, "val/cac_ltoc": val_cac_ltoc,
+                        }
+                        if val_ar_psnr is not None:
+                            wandb_log["val/ar_psnr"] = val_ar_psnr
+                        wandb.log(wandb_log)
                 dist.barrier()
         
         me.synchronize_between_processes()
@@ -306,6 +388,20 @@ def main_training():
     print('\n\n')
     print(f'  [*] [PT finished]  Total cost: {total_time},   Lm: {best_L_mean:.3f} ({L_mean}),   Lt: {best_L_tail:.3f} ({L_tail})')
     print('\n\n')
+    experiment_recorder.append_event(args, "finished", {
+        "total_time": total_time,
+        "best_L_mean": best_L_mean,
+        "best_L_tail": best_L_tail,
+        "best_acc_mean": best_acc_mean,
+        "best_acc_tail": best_acc_tail,
+        "best_val_loss_mean": best_val_loss_mean,
+        "best_val_loss_tail": best_val_loss_tail,
+        "best_val_total_loss": best_val_total_loss,
+        "best_val_acc_mean": best_val_acc_mean,
+        "best_val_acc_tail": best_val_acc_tail,
+        "best_val_hard_psnr": best_val_hard_psnr,
+        "best_val_ar_psnr": best_val_ar_psnr,
+    })
     
     del stats
     del iters_train, ld_train

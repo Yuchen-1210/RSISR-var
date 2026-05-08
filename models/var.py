@@ -79,6 +79,45 @@ class ControlNetConditioningEmbedding(nn.Module):
         return [embedding, out_rgbs] if self.return_rgbs else [embedding, None]
 
 
+def sobel_torch(x: torch.Tensor) -> torch.Tensor:
+    sobel_x = torch.tensor(
+        [[1, 0, -1], [2, 0, -2], [1, 0, -1]],
+        dtype=x.dtype, device=x.device,
+    ).view(1, 1, 3, 3)
+    sobel_y = torch.tensor(
+        [[1, 2, 1], [0, 0, 0], [-1, -2, -1]],
+        dtype=x.dtype, device=x.device,
+    ).view(1, 1, 3, 3)
+    gx = F.conv2d(x, sobel_x.repeat(x.shape[1], 1, 1, 1), padding=1, groups=x.shape[1])
+    gy = F.conv2d(x, sobel_y.repeat(x.shape[1], 1, 1, 1), padding=1, groups=x.shape[1])
+    return torch.sqrt(gx.square() + gy.square() + 1e-12)
+
+
+class CrossAttention(nn.Module):
+    def __init__(self, embed_dim: int, num_heads: int):
+        super().__init__()
+        assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads."
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        self.scale = self.head_dim ** -0.5
+        self.q_proj = nn.Linear(embed_dim, embed_dim)
+        self.k_proj = nn.Linear(embed_dim, embed_dim)
+        self.v_proj = nn.Linear(embed_dim, embed_dim)
+        self.out_proj = nn.Linear(embed_dim, embed_dim)
+
+    def forward(self, x_q: torch.Tensor, x_kv: torch.Tensor):
+        B, Lq, _ = x_q.shape
+        _, Lkv, _ = x_kv.shape
+        q = self.q_proj(x_q).view(B, Lq, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x_kv).view(B, Lkv, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x_kv).view(B, Lkv, self.num_heads, self.head_dim).transpose(1, 2)
+        attn = (q @ k.transpose(-2, -1)) * self.scale
+        attn = F.softmax(attn, dim=-1)
+        out = (attn @ v).transpose(1, 2).reshape(B, Lq, self.embed_dim)
+        return self.out_proj(out), attn
+
+
 class VAR_RoPE(nn.Module):
     def __init__(
         self, vae_local: VQVAE,
@@ -87,6 +126,7 @@ class VAR_RoPE(nn.Module):
         attn_l2_norm=False,
         patch_nums=(1, 2, 3, 4, 5, 6, 8, 10, 13, 16),   # 10 steps by default
         flash_if_available=True, fused_if_available=True,
+        use_cac: bool = False, cac_rank: int = 8, use_edge_condition: bool = False,
     ):
         super().__init__()
         # 0. hyperparameters
@@ -125,6 +165,11 @@ class VAR_RoPE(nn.Module):
         self.vae_proxy: Tuple[VQVAE] = (vae_local,)
         self.vae_quant_proxy: Tuple[VectorQuantizer2] = (quant,)
         self.con_embedding = ControlNetConditioningEmbedding(self.C, 3, (32, 128, 256, 512, 1536) , return_rgbs=False)
+        self.use_edge_condition = bool(use_edge_condition)
+        if self.use_edge_condition:
+            self.edge_embedding = ControlNetConditioningEmbedding(self.C, 3, (32, 128, 256, 512, 1536), return_rgbs=False)
+            self.edge_cross_attention = CrossAttention(self.C, self.num_heads)
+            self.edge_gate = nn.Parameter(torch.zeros(1))
         self.word_embed = nn.Linear(self.Cvae, self.C)
         
         # 2. class embedding
@@ -201,6 +246,25 @@ class VAR_RoPE(nn.Module):
         self.head_nm = AdaLNBeforeHead(self.C, self.D, norm_layer=norm_layer)
         self.head = nn.Linear(self.C, self.V)
 
+        self.use_cac = bool(use_cac)
+        self.cb_cond = None
+        if self.use_cac:
+            assert getattr(quant, "use_codebook_lora", False), "use_cac=True requires VQVAE quantize.use_codebook_lora=True"
+            assert int(getattr(quant, "lora_rank", cac_rank)) == int(cac_rank)
+            self.vq = quant
+            for p in quant.parameters():
+                p.requires_grad_(False)
+            for _, p in quant.named_lora_parameters():
+                p.requires_grad_(True)
+            self.cb_lora_rank = int(cac_rank)
+            self.cb_cond = nn.Sequential(
+                norm_layer(self.C, elementwise_affine=False),
+                nn.SiLU(inplace=False),
+                nn.Linear(self.C, 4 * self.cb_lora_rank),
+                nn.SiLU(inplace=False),
+                nn.Linear(4 * self.cb_lora_rank, self.cb_lora_rank),
+            )
+
         self.decoder_norm = norm_layer(self.C)
         self.diffloss = DiffLoss(
             target_channels=self.Cvae,
@@ -226,6 +290,27 @@ class VAR_RoPE(nn.Module):
         z = z.reshape(bs * seq_len, -1).repeat(self.diffusion_batch_mul, 1)
         loss = self.diffloss(z=z, target=target, mask=mask)
         return loss
+
+    def _condition_tokens(self, lr_inp: torch.Tensor):
+        B = lr_inp.shape[0]
+        lr_cond, out_rgbs = self.con_embedding(lr_inp)
+        sos = lr_cond.view(B, self.C, -1).permute(0, 2, 1)
+        if self.use_edge_condition:
+            edge_cond, _ = self.edge_embedding(sobel_torch(lr_inp))
+            edge_tokens = edge_cond.view(B, self.C, -1).permute(0, 2, 1)
+            edge_delta, _ = self.edge_cross_attention(sos, edge_tokens)
+            sos = sos + torch.tanh(self.edge_gate) * edge_delta
+        return sos, out_rgbs
+
+    def _h_from_sos(self, sos_BLC: torch.Tensor):
+        if not self.use_cac:
+            return None
+        return self.cb_cond(sos_BLC.mean(dim=1))
+
+    def _embedding_for_idx(self, idx_Bl: torch.Tensor, h_Br: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self.use_cac and h_Br is not None:
+            return self.vae_quant_proxy[0].embedding_lora(idx_Bl, h_Br)
+        return self.vae_quant_proxy[0].embedding(idx_Bl)
 
     def sample_orders(self, bsz):
         # generate a batch of random generation orders
@@ -276,12 +361,12 @@ class VAR_RoPE(nn.Module):
         if g_seed is None: rng = None
         else: self.rng.manual_seed(g_seed); rng = self.rng
 
-        lr_inp, _ = self.con_embedding(lr_inp)
-        lr_inp = lr_inp.view(B, self.C, -1).permute(0,2,1)
-        assert lr_inp is not None
-        assert lr_inp.shape[1] == self.context_token - 1
+        lr_tokens, _ = self._condition_tokens(lr_inp)
+        assert lr_tokens is not None
+        assert lr_tokens.shape[1] == self.context_token - 1
+        cb_h_Br = self._h_from_sos(lr_tokens)
 
-        sos = lr_inp.repeat(2, 1, 1)
+        sos = lr_tokens.repeat(2, 1, 1)
 
         if self.label_B_flag:
             cond_BD = self.class_emb(torch.cat((label_B, torch.full_like(label_B, fill_value=self.num_classes-1)), dim=0))
@@ -325,7 +410,7 @@ class VAR_RoPE(nn.Module):
             
             idx_Bl = sample_with_top_k_top_p_(logits_BlV, rng=rng, top_k=top_k, top_p=top_p, num_samples=1)[:, :, 0]
             if not more_smooth: # this is the default case
-                h_BChw = self.vae_quant_proxy[0].embedding(idx_Bl)   # B, l, Cvae
+                h_BChw = self._embedding_for_idx(idx_Bl, cb_h_Br)   # B, l, Cvae
             else:   # not used when evaluating FID/IS/Precision/Recall
                 gum_t = max(0.27 * (1 - ratio * 0.95), 0.005)   # refer to mask-git
                 h_BChw = gumbel_softmax_with_rng(logits_BlV.mul(1 + ratio), tau=gum_t, hard=False, dim=-1, rng=rng) @ self.vae_quant_proxy[0].embedding.weight.unsqueeze(0)
@@ -345,7 +430,7 @@ class VAR_RoPE(nn.Module):
 
         final_stage = 0
         if final_stage == 0:  
-            last_stage_discrete_cond = self.vae_quant_proxy[0].embedding(idx_Bl)
+            last_stage_discrete_cond = self._embedding_for_idx(idx_Bl, cb_h_Br)
             last_stage_discrete_cond = self.word_embed(last_stage_discrete_cond)
             last_stage_discrete_cond = torch.cat([last_stage_discrete_cond, last_stage_discrete_cond], dim=0)
             last_stage_cond = self.decoder_norm(last_layer_cond + last_stage_discrete_cond)
@@ -394,8 +479,8 @@ class VAR_RoPE(nn.Module):
         )
 
         with torch.cuda.amp.autocast(enabled=False):
-            lr_inp, out_rgbs = self.con_embedding(lr_inp)
-            sos = lr_inp.view(B, self.C, -1).permute(0,2,1)
+            sos, out_rgbs = self._condition_tokens(lr_inp)
+            cb_h_Br = self._h_from_sos(sos)
             if self.label_B_flag:
                 cond_BD = self.class_emb(label_B)
             sos = torch.cat((sos, cond_BD.unsqueeze(1)), dim=1)
@@ -446,7 +531,7 @@ class VAR_RoPE(nn.Module):
             except:
                 idx_BL_sampled = last_layer_gt_discrete
         
-        last_stage_discrete_embed = self.vae_quant_proxy[0].embedding(idx_BL_sampled)
+        last_stage_discrete_embed = self._embedding_for_idx(idx_BL_sampled, cb_h_Br)
         last_stage_discrete_cond = self.word_embed(last_stage_discrete_embed)
         last_layer_cond = self.decoder_norm(last_layer_cond + last_stage_discrete_cond)
 
@@ -454,7 +539,7 @@ class VAR_RoPE(nn.Module):
         diff_loss = self.forward_diff_loss(
             z=last_layer_cond, target=last_layer_gt_continuous
         )
-        return (x_BLC, diff_loss, out_rgbs, mask_wo_prev_stages)    # logits BLV, V is vocab_size
+        return (x_BLC, diff_loss, out_rgbs, mask_wo_prev_stages, cb_h_Br)    # logits BLV, V is vocab_size
     
     def init_weights(self, init_adaln=0.5, init_adaln_gamma=1e-5, init_head=0.02, init_std=0.02, conv_std_or_gain=0.02):
         if init_std < 0: init_std = (1 / self.C / 3) ** 0.5     # init_std < 0: automated

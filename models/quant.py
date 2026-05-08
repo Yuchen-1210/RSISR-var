@@ -17,6 +17,7 @@ class VectorQuantizer2(nn.Module):
     def __init__(
         self, vocab_size, Cvae, using_znorm, beta: float = 0.25,
         default_qresi_counts=0, v_patch_nums=None, quant_resi=0.5, share_quant_resi=4,  # share_quant_resi: args.qsr
+        use_codebook_lora: bool = False, lora_rank: int = 8,
     ):
         super().__init__()
         self.vocab_size: int = vocab_size
@@ -37,9 +38,41 @@ class VectorQuantizer2(nn.Module):
         
         self.beta: float = beta
         self.embedding = nn.Embedding(self.vocab_size, self.Cvae)
+
+        self.use_codebook_lora = use_codebook_lora
+        self.lora_rank = int(lora_rank)
+        if self.use_codebook_lora:
+            self.U = nn.Parameter(torch.randn(self.vocab_size, self.lora_rank) * 0.02)
+            self.V = nn.Parameter(torch.randn(self.Cvae, self.lora_rank) * 0.02)
+            self.lora_gate = nn.Parameter(torch.zeros(1))
         
         # only used for progressive training of VAR (not supported yet, will be tested and supported in the future)
         self.prog_si = -1   # progressive training: not supported yet, prog_si always -1
+
+    def named_lora_parameters(self):
+        if not self.use_codebook_lora:
+            return ()
+        return (
+            ("U", self.U),
+            ("V", self.V),
+            ("lora_gate", self.lora_gate),
+        )
+
+    @torch.no_grad()
+    def _check_lora_shapes(self, idx_Bl: torch.Tensor, h_Br: torch.Tensor):
+        assert idx_Bl.dim() == 2, f"idx_Bl should be [B,l], got {idx_Bl.shape}"
+        assert h_Br.dim() == 2, f"h_Br should be [B,r], got {h_Br.shape}"
+        assert h_Br.shape[1] == self.lora_rank, f"h_Br.shape[1]={h_Br.shape[1]} != lora_rank={self.lora_rank}"
+
+    def embedding_lora(self, idx_Bl: torch.Tensor, h_Br: torch.Tensor) -> torch.Tensor:
+        if not self.use_codebook_lora:
+            return self.embedding(idx_Bl)
+
+        self._check_lora_shapes(idx_Bl, h_Br)
+        base = self.embedding(idx_Bl)
+        offset_r = self.U[idx_Bl] * h_Br.unsqueeze(1)
+        offset = offset_r @ self.V.T
+        return base + torch.tanh(self.lora_gate) * offset
     
     def eini(self, eini):
         if eini > 0: nn.init.trunc_normal_(self.embedding.weight.data, std=eini)

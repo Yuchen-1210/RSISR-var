@@ -13,9 +13,18 @@ def normalize_01_into_pm1(x):  # normalize x from [0, 1] to [-1, 1] by (x*2) - 1
 def build_dataset(
     valid_data_path: str, final_reso: int,
     tokenizer, null_text_ratio, original_image_ratio,
+    train_data_path: str = 'trainset',
+    train_neg_data_path: str = 'trainset_neg',
+    degradation_config_path: str = 'dataloader/params_realesrgan.yml',
 ):
     # build augmentations
-    train_set = LocalImageDataset_LPM(image_size=final_reso, tokenizer=tokenizer)
+    train_set = LocalImageDataset_LPM(
+        pngtxt_dir=train_data_path,
+        neg_dir=train_neg_data_path,
+        degradation_config_path=degradation_config_path,
+        image_size=final_reso,
+        tokenizer=tokenizer,
+    )
     val_set = TestDataset(valid_data_path, image_size=final_reso, tokenizer=tokenizer, resize_bak=True)
     num_classes = 1000
     print(f'[Dataset] {len(train_set)=}, {len(val_set)=}, {num_classes=}')    

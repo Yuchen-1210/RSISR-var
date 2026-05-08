@@ -69,6 +69,29 @@ class Args(Tap):
     fuse: bool = False       # whether to use fused op like flash attn, xformers, fused MLP, fused LayerNorm, etc.
     
     # data
+    train_data_path: str = 'trainset'
+    train_neg_data_path: str = 'trainset_neg'
+    degradation_config_path: str = 'dataloader/params_realesrgan.yml'
+    record_experiment: bool = True
+    record_git_diff: bool = True
+    record_system_info: bool = True
+
+    # Real-IISR style condition-adaptive codebook ablations.
+    use_cac: bool = False
+    cac_rank: int = 8
+    use_edge_condition: bool = False
+    cac_mse_weight: float = 0.0
+    cac_edge_weight: float = 0.0
+    cac_ltoc_weight: float = 0.0
+    cac_ltoc_patch_size: int = 8
+
+    val_ar_psnr_limit: int = 0     # 0 disables slow AR validation PSNR; >0 uses a fixed-size subset; <0 uses all val images
+    val_ar_psnr_every: int = 1     # run AR PSNR every N epochs when val_ar_psnr_limit != 0
+    val_ar_cfg: float = 7.0
+    val_ar_top_k: int = 1
+    val_ar_top_p: float = 0.75
+    val_ar_seed: int = 20260508
+    val_ar_batch_size: int = 0  # 0 uses the validation loader batch size; >0 chunks AR validation batches
     pn: str = '1_2_3_4_6_9_13_18_24_32'
     patch_size: int = 16
     patch_nums: tuple = None    # [automatically set; don't specify this] = tuple(map(int, args.pn.replace('-', '_').split('_')))
@@ -97,6 +120,12 @@ class Args(Tap):
     vacc_tail: float = None     # [automatically set; don't specify this]
     vL_mean: float = None       # [automatically set; don't specify this]
     vL_tail: float = None       # [automatically set; don't specify this]
+    vpsnr: float = None         # [automatically set; don't specify this]
+    varpsnr: float = None       # [automatically set; don't specify this]
+    vtotal_loss: float = None   # [automatically set; don't specify this]
+    vcac_mse: float = None      # [automatically set; don't specify this]
+    vcac_edge: float = None     # [automatically set; don't specify this]
+    vcac_ltoc: float = None     # [automatically set; don't specify this]
     grad_norm: float = None     # [automatically set; don't specify this]
     cur_lr: float = None        # [automatically set; don't specify this]
     cur_wd: float = None        # [automatically set; don't specify this]
@@ -191,7 +220,8 @@ class Args(Tap):
             'it': self.cur_it, 'ep': self.cur_ep,
             'lr': self.cur_lr, 'wd': self.cur_wd, 'grad_norm': self.grad_norm,
             'L_mean': self.L_mean, 'L_tail': self.L_tail, 'acc_mean': self.acc_mean, 'acc_tail': self.acc_tail,
-            'vL_mean': self.vL_mean, 'vL_tail': self.vL_tail, 'vacc_mean': self.vacc_mean, 'vacc_tail': self.vacc_tail,
+            'vL_mean': self.vL_mean, 'vL_tail': self.vL_tail, 'vacc_mean': self.vacc_mean, 'vacc_tail': self.vacc_tail, 'vpsnr': self.vpsnr, 'varpsnr': self.varpsnr,
+            'vtotal_loss': self.vtotal_loss, 'vcac_mse': self.vcac_mse, 'vcac_edge': self.vcac_edge, 'vcac_ltoc': self.vcac_ltoc,
             'remain_time': self.remain_time, 'finish_time': self.finish_time,
         }.items():
             if hasattr(v, 'item'): v = v.item()
@@ -234,7 +264,7 @@ def init_dist_and_get_args():
         print(f'=========================== WARNING: UNEXPECTED EXTRA ARGS ===========================')
         print(f'======================================================================================\n\n')
     
-    args.local_out_dir_path = "results/" + args.exp_name
+    args.local_out_dir_path = os.path.abspath(os.path.join("results", args.exp_name))
     # init torch distributed
     from utils import misc
     os.makedirs(args.local_out_dir_path, exist_ok=True)

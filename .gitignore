@@ -172,3 +172,15 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Project-local data, checkpoints, and generated experiment artifacts.
+# Keep these on disk, not in git. Commit code, configs, and curated notes instead.
+LoveDA/
+checkpoints/
+results/
+wandb/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.npz
