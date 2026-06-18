@@ -230,6 +230,27 @@ def build_expanded_teacher(args, device: torch.device) -> VQVAE:
     return teacher
 
 
+def gaussian_kernel(channels: int, kernel_size: int, sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    coords = torch.arange(kernel_size, device=device, dtype=dtype) - kernel_size // 2
+    kernel_1d = torch.exp(-(coords.square()) / (2 * sigma * sigma))
+    kernel_1d = kernel_1d / kernel_1d.sum()
+    kernel_2d = torch.outer(kernel_1d, kernel_1d)
+    return kernel_2d.expand(channels, 1, kernel_size, kernel_size).contiguous()
+
+
+def apply_unsharp_minus_one_to_one(x: torch.Tensor, strength: float, kernel_size: int) -> torch.Tensor:
+    if strength == 0.0:
+        return x
+    if kernel_size < 3 or kernel_size % 2 == 0:
+        raise ValueError(f'teacher_unsharp_kernel_size must be odd and >= 3, got {kernel_size}')
+    x01 = (x + 1.0) * 0.5
+    sigma = max(kernel_size / 6.0, 0.1)
+    weight = gaussian_kernel(x01.shape[1], kernel_size, sigma, x01.device, x01.dtype)
+    blur = F.conv2d(x01, weight, padding=kernel_size // 2, groups=x01.shape[1])
+    sharpened = (x01 + strength * (x01 - blur)).clamp(0.0, 1.0)
+    return sharpened * 2.0 - 1.0
+
+
 def denorm(x: torch.Tensor) -> torch.Tensor:
     return (x.detach().float().clamp(-1, 1) + 1.0) * 0.5
 
@@ -605,6 +626,8 @@ def main():
     parser.add_argument('--teacher_sobel_weight', type=float, default=0.0)
     parser.add_argument('--teacher_laplacian_weight', type=float, default=0.0)
     parser.add_argument('--teacher_highpass_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_unsharp_strength', type=float, default=0.0)
+    parser.add_argument('--teacher_unsharp_kernel_size', type=int, default=9)
     parser.add_argument('--vq_weight', type=float, default=1.0)
     parser.add_argument('--random_crop', action='store_true')
     parser.add_argument('--no_random_flip', action='store_true')
@@ -729,6 +752,8 @@ def main():
                     'teacher_sobel_weight': args.teacher_sobel_weight,
                     'teacher_laplacian_weight': args.teacher_laplacian_weight,
                     'teacher_highpass_weight': args.teacher_highpass_weight,
+                    'teacher_unsharp_strength': args.teacher_unsharp_strength,
+                    'teacher_unsharp_kernel_size': args.teacher_unsharp_kernel_size,
                     'vq_weight': args.vq_weight,
                 },
                 'preview_config': {
@@ -769,6 +794,11 @@ def main():
                 if teacher_vae is not None:
                     with torch.no_grad():
                         teacher_recon, _teacher_usages, _teacher_vq_loss = teacher_vae(images)
+                        teacher_recon = apply_unsharp_minus_one_to_one(
+                            teacher_recon,
+                            strength=args.teacher_unsharp_strength,
+                            kernel_size=args.teacher_unsharp_kernel_size,
+                        )
                 recon, _usages, vq_loss = vae(images)
                 loss, loss_dict = compute_stage1_loss(
                     recon=recon,
