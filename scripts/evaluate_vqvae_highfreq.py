@@ -342,10 +342,12 @@ def plot_summary(args, rows: Sequence[Dict]):
         ("grad_ratio_recon_over_orig", "Gradient retention"),
         ("lap_var_ratio_recon_over_orig", "Laplacian variance retention"),
     ]
+    palette = ["#555555", "#b84a4a", "#5b7db8", "#58a06a", "#8c6bb1", "#d98b2b", "#2b9a9a", "#9a4f8c"]
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2), dpi=180)
     for ax, (key, title) in zip(axes, metrics):
         values = [float(row[key]) for row in rows]
-        ax.bar(range(len(values)), values, color=["#555555", "#b84a4a", "#5b7db8", "#58a06a", "#8c6bb1"])
+        colors = [palette[index % len(palette)] for index in range(len(values))]
+        ax.bar(range(len(values)), values, color=colors)
         ax.set_title(title, fontsize=10)
         ax.set_xticks(range(len(labels)))
         ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=7)
@@ -357,6 +359,7 @@ def plot_summary(args, rows: Sequence[Dict]):
 
 def plot_fft(args, spectra_by_model: Dict[str, Dict[str, object]]):
     fig, ax = plt.subplots(figsize=(7.8, 5.0), dpi=180)
+    palette = ["#555555", "#b84a4a", "#5b7db8", "#58a06a", "#8c6bb1", "#d98b2b", "#2b9a9a", "#9a4f8c"]
     colors = {
         "base_4096": "#555555",
         "A_full_ze_kmeans": "#b84a4a",
@@ -365,7 +368,7 @@ def plot_fft(args, spectra_by_model: Dict[str, Dict[str, object]]):
         "C2_residual_frest_scale_matched": "#8c6bb1",
     }
     original_plotted = False
-    for model, payload in spectra_by_model.items():
+    for model_index, (model, payload) in enumerate(spectra_by_model.items()):
         radius = payload["radius"]
         original = payload["original"]
         recon = payload["recon"]
@@ -373,7 +376,7 @@ def plot_fft(args, spectra_by_model: Dict[str, Dict[str, object]]):
         if not original_plotted:
             ax.plot(radius, original / denom, color="#222222", linewidth=2.0, linestyle="--", label="Original")
             original_plotted = True
-        ax.plot(radius, recon / denom, linewidth=1.5, color=colors.get(model), label=model)
+        ax.plot(radius, recon / denom, linewidth=1.5, color=colors.get(model, palette[model_index % len(palette)]), label=model)
     ax.axvspan(0.5, 1.0, color="#e5c36a", alpha=0.16, label="rho >= 0.5")
     ax.set_title("Radial FFT energy spectrum on LoveDA")
     ax.set_xlabel("Normalized frequency radius")
