@@ -196,6 +196,40 @@ def load_vae(args):
     return vae
 
 
+def teacher_detail_enabled(args) -> bool:
+    return any(
+        weight > 0
+        for weight in (
+            args.teacher_recon_weight,
+            args.teacher_sobel_weight,
+            args.teacher_laplacian_weight,
+            args.teacher_highpass_weight,
+        )
+    )
+
+
+def build_expanded_teacher(args, device: torch.device) -> VQVAE:
+    teacher = load_vae(args)
+    centers_payload = torch.load(args.kmeans_centers, map_location='cpu')
+    if torch.is_tensor(centers_payload):
+        centers = centers_payload
+    elif isinstance(centers_payload, dict):
+        for key in ('centers', 'cluster_centers', 'cluster_centers_', 'kmeans_centers', 'codebook_centers'):
+            centers = centers_payload.get(key)
+            if torch.is_tensor(centers):
+                break
+        else:
+            raise KeyError(f'could not find codebook centers tensor in {args.kmeans_centers}')
+    else:
+        raise TypeError(f'unsupported centers payload type: {type(centers_payload)!r}')
+    teacher.expand_codebook(centers, freeze_old=True)
+    teacher.to(device)
+    teacher.eval()
+    for param in teacher.parameters():
+        param.requires_grad_(False)
+    return teacher
+
+
 def denorm(x: torch.Tensor) -> torch.Tensor:
     return (x.detach().float().clamp(-1, 1) + 1.0) * 0.5
 
@@ -423,6 +457,7 @@ def compute_stage1_loss(
     perceptual_loss_fn: Optional[nn.Module],
     laplacian_loss_fn: Optional[nn.Module] = None,
     highpass_loss_fn: Optional[nn.Module] = None,
+    teacher_recon: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     zero = recon.new_zeros(())
     if vq_loss.ndim > 0:
@@ -441,6 +476,25 @@ def compute_stage1_loss(
     perceptual_loss = perceptual_loss_fn(recon, target) if perceptual_loss_fn is not None else zero
     laplacian_loss = laplacian_loss_fn(recon, target) if laplacian_loss_fn is not None else zero
     highpass_loss = highpass_loss_fn(recon, target) if highpass_loss_fn is not None else zero
+    if teacher_recon is not None:
+        teacher_recon = teacher_recon.detach()
+        teacher_recon_loss = F.l1_loss(recon, teacher_recon) if args.teacher_recon_weight > 0 else zero
+        teacher_sobel_loss = sobel_loss_fn(recon, teacher_recon) if sobel_loss_fn is not None and args.teacher_sobel_weight > 0 else zero
+        teacher_laplacian_loss = (
+            laplacian_loss_fn(recon, teacher_recon)
+            if laplacian_loss_fn is not None and args.teacher_laplacian_weight > 0
+            else zero
+        )
+        teacher_highpass_loss = (
+            highpass_loss_fn(recon, teacher_recon)
+            if highpass_loss_fn is not None and args.teacher_highpass_weight > 0
+            else zero
+        )
+    else:
+        teacher_recon_loss = zero
+        teacher_sobel_loss = zero
+        teacher_laplacian_loss = zero
+        teacher_highpass_loss = zero
     total_loss = (
         args.mse_weight * mse_loss
         + args.l1_weight * l1_loss
@@ -448,6 +502,10 @@ def compute_stage1_loss(
         + args.perceptual_weight * perceptual_loss
         + getattr(args, 'laplacian_weight', 0.0) * laplacian_loss
         + getattr(args, 'highpass_weight', 0.0) * highpass_loss
+        + args.teacher_recon_weight * teacher_recon_loss
+        + args.teacher_sobel_weight * teacher_sobel_loss
+        + args.teacher_laplacian_weight * teacher_laplacian_loss
+        + args.teacher_highpass_weight * teacher_highpass_loss
         + args.vq_weight * vq_loss
     )
     return total_loss, {
@@ -458,6 +516,10 @@ def compute_stage1_loss(
         'perceptual_loss': perceptual_loss,
         'laplacian_loss': laplacian_loss,
         'highpass_loss': highpass_loss,
+        'teacher_recon_loss': teacher_recon_loss,
+        'teacher_sobel_loss': teacher_sobel_loss,
+        'teacher_laplacian_loss': teacher_laplacian_loss,
+        'teacher_highpass_loss': teacher_highpass_loss,
         'vq_loss': vq_loss,
     }
 
@@ -471,6 +533,10 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
         'perceptual_loss',
         'laplacian_loss',
         'highpass_loss',
+        'teacher_recon_loss',
+        'teacher_sobel_loss',
+        'teacher_laplacian_loss',
+        'teacher_highpass_loss',
         'vq_loss',
     ]
     values = torch.stack([loss_dict[key].detach().float() for key in keys])
@@ -535,6 +601,10 @@ def main():
     parser.add_argument('--perceptual_layers', type=str, default='3_8_15')
     parser.add_argument('--perceptual_layer_weights', type=str, default='1_1_1')
     parser.add_argument('--perceptual_resize', type=int, default=224)
+    parser.add_argument('--teacher_recon_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_sobel_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_laplacian_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_highpass_weight', type=float, default=0.0)
     parser.add_argument('--vq_weight', type=float, default=1.0)
     parser.add_argument('--random_crop', action='store_true')
     parser.add_argument('--no_random_flip', action='store_true')
@@ -620,12 +690,13 @@ def main():
             with (args.output_dir / 'fixed_preview_paths.json').open('w') as handle:
                 json.dump([str(path) for path in fixed_preview_paths], handle, indent=2)
             save_image(denorm(fixed_preview_batch), args.output_dir / 'fixed_preview_originals.png', nrow=len(fixed_preview_paths))
+    teacher_vae = build_expanded_teacher(args, device) if teacher_detail_enabled(args) else None
     vae, data_parallel_device_ids = maybe_wrap_data_parallel(vae, args, device)
     vae = maybe_wrap_ddp(vae, args, dist_info)
-    sobel_loss_fn = SobelGradientLoss().to(device) if args.sobel_weight > 0 else None
+    sobel_loss_fn = SobelGradientLoss().to(device) if args.sobel_weight > 0 or args.teacher_sobel_weight > 0 else None
     perceptual_loss_fn = build_perceptual_loss(args, device)
-    laplacian_loss_fn = LaplacianLoss().to(device) if args.laplacian_weight > 0 else None
-    highpass_loss_fn = HighPassLoss(args.highpass_kernel_size).to(device) if args.highpass_weight > 0 else None
+    laplacian_loss_fn = LaplacianLoss().to(device) if args.laplacian_weight > 0 or args.teacher_laplacian_weight > 0 else None
+    highpass_loss_fn = HighPassLoss(args.highpass_kernel_size).to(device) if args.highpass_weight > 0 or args.teacher_highpass_weight > 0 else None
     writer = None
     if is_main and not args.no_tensorboard:
         if SummaryWriter is None:
@@ -652,6 +723,11 @@ def main():
                     'perceptual_layers': args.perceptual_layers,
                     'perceptual_layer_weights': args.perceptual_layer_weights,
                     'perceptual_resize': args.perceptual_resize,
+                    'teacher_enabled': teacher_vae is not None,
+                    'teacher_recon_weight': args.teacher_recon_weight,
+                    'teacher_sobel_weight': args.teacher_sobel_weight,
+                    'teacher_laplacian_weight': args.teacher_laplacian_weight,
+                    'teacher_highpass_weight': args.teacher_highpass_weight,
                     'vq_weight': args.vq_weight,
                 },
                 'preview_config': {
@@ -688,6 +764,10 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             amp_context = torch.autocast(device_type='cuda', dtype=amp_dtype) if use_amp else nullcontext()
             with amp_context:
+                teacher_recon = None
+                if teacher_vae is not None:
+                    with torch.no_grad():
+                        teacher_recon, _teacher_usages, _teacher_vq_loss = teacher_vae(images)
                 recon, _usages, vq_loss = vae(images)
                 loss, loss_dict = compute_stage1_loss(
                     recon=recon,
@@ -698,6 +778,7 @@ def main():
                     perceptual_loss_fn=perceptual_loss_fn,
                     laplacian_loss_fn=laplacian_loss_fn,
                     highpass_loss_fn=highpass_loss_fn,
+                    teacher_recon=teacher_recon,
                 )
             scaler.scale(loss).backward()
             if args.grad_clip > 0:
@@ -719,6 +800,7 @@ def main():
                         'perc': f'{log_values["perceptual_loss"]:.4f}',
                         'lap': f'{log_values["laplacian_loss"]:.4f}',
                         'hp': f'{log_values["highpass_loss"]:.4f}',
+                        'thp': f'{log_values["teacher_highpass_loss"]:.4f}',
                         'vq': f'{log_values["vq_loss"]:.4f}',
                     })
                     with loss_log_path.open('a') as handle:
