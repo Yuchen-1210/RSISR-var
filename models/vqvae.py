@@ -5,6 +5,7 @@ References:
 - VQVAE (VQModel): https://github.com/CompVis/stable-diffusion/blob/21f890f9da3cfbeaba8e2ac3c425ee9e998d5229/ldm/models/autoencoder.py#L14
 """
 import os
+import fnmatch
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -19,6 +20,27 @@ def _find_lora_target_modules(module: nn.Module) -> List[str]:
         name for name, child in module.named_modules()
         if name and isinstance(child, (nn.Conv2d, nn.Linear))
     ]
+
+
+def _match_lora_pattern(name: str, pattern: str) -> bool:
+    return pattern in name or fnmatch.fnmatch(name, pattern)
+
+
+def _filter_lora_target_modules(
+    target_modules: Sequence[str],
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+) -> List[str]:
+    include = tuple(pattern for pattern in (include or ()) if pattern)
+    exclude = tuple(pattern for pattern in (exclude or ()) if pattern)
+    filtered = []
+    for name in target_modules:
+        if include and not any(_match_lora_pattern(name, pattern) for pattern in include):
+            continue
+        if exclude and any(_match_lora_pattern(name, pattern) for pattern in exclude):
+            continue
+        filtered.append(name)
+    return filtered
 
 
 def _load_codebook_vectors(vectors_or_path: Union[str, os.PathLike, torch.Tensor]) -> torch.Tensor:
@@ -97,6 +119,8 @@ class VQVAE(nn.Module):
         alpha: Optional[int] = None,
         dropout: float = 0.0,
         adapter_name: str = 'default',
+        target_include: Optional[Sequence[str]] = None,
+        target_exclude: Optional[Sequence[str]] = None,
     ) -> Dict[str, List[str]]:
         try:
             from peft import LoraConfig
@@ -115,7 +139,11 @@ class VQVAE(nn.Module):
             if part not in {'encoder', 'decoder'}:
                 raise ValueError(f'unsupported LoRA part {part!r}; expected encoder or decoder')
             module = getattr(self, part)
-            target_modules = _find_lora_target_modules(module)
+            target_modules = _filter_lora_target_modules(
+                _find_lora_target_modules(module),
+                include=target_include,
+                exclude=target_exclude,
+            )
             if not target_modules:
                 raise ValueError(f'no Conv2d/Linear modules found under VQ-VAE {part}')
             config = LoraConfig(
@@ -143,6 +171,8 @@ class VQVAE(nn.Module):
         lora_alpha: Optional[int] = None,
         lora_dropout: float = 0.0,
         adapter_name: str = 'stage1_decoder',
+        lora_target_include: Optional[Sequence[str]] = None,
+        lora_target_exclude: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         for param in self.parameters():
             param.requires_grad_(False)
@@ -156,11 +186,15 @@ class VQVAE(nn.Module):
             alpha=lora_alpha,
             dropout=lora_dropout,
             adapter_name=adapter_name,
+            target_include=lora_target_include,
+            target_exclude=lora_target_exclude,
         )
         return {
             'old_vocab_size': old_vocab_size,
             'new_vocab_size': new_vocab_size,
             'lora_targets': injected,
+            'lora_target_include': list(lora_target_include or []),
+            'lora_target_exclude': list(lora_target_exclude or []),
         }
 
     def restore_frozen_codebook_prefix(self):

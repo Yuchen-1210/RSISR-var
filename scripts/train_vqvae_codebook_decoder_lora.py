@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', '0,1')
-allowed_devices = {'0', '1'}
+allowed_devices = {'0', '1', '2'}
 requested_devices = {item.strip() for item in visible_devices.split(',') if item.strip()}
 if requested_devices and not requested_devices.issubset(allowed_devices):
-    raise RuntimeError(f'Only GPU 0 and 1 are allowed, got CUDA_VISIBLE_DEVICES={visible_devices!r}')
+    raise RuntimeError(f'Only GPU 0, 1, and 2 are allowed, got CUDA_VISIBLE_DEVICES={visible_devices!r}')
 os.environ['CUDA_VISIBLE_DEVICES'] = visible_devices or '0,1'
 # This machine has repeatedly hit NCCL hangs on local 0/1 DDP runs. Keep these
 # overridable via the shell, but default to the stable path for this experiment.
@@ -57,6 +57,13 @@ def parse_int_tuple(value: str) -> Tuple[int, ...]:
 
 def parse_float_tuple(value: str) -> Tuple[float, ...]:
     return tuple(float(x) for x in value.replace('-', '_').split('_') if x)
+
+
+def parse_pattern_list(value: str) -> Tuple[str, ...]:
+    if not value:
+        return ()
+    normalized = value.replace(';', ',').replace('|', ',')
+    return tuple(item.strip() for item in normalized.split(',') if item.strip())
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:
@@ -312,6 +319,46 @@ class SobelGradientLoss(nn.Module):
         return F.l1_loss(pred_gx, target_gx) + F.l1_loss(pred_gy, target_gy)
 
 
+class LaplacianLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        kernel = torch.tensor(
+            [[0, 1, 0], [1, -4, 1], [0, 1, 0]],
+            dtype=torch.float32,
+        ).view(1, 1, 3, 3)
+        self.register_buffer('kernel', kernel)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred01 = (pred.float() + 1.0) * 0.5
+        target01 = (target.float() + 1.0) * 0.5
+        channels = pred01.shape[1]
+        weight = self.kernel.repeat(channels, 1, 1, 1)
+        pred_lap = F.conv2d(F.pad(pred01, (1, 1, 1, 1), mode='reflect'), weight, groups=channels)
+        target_lap = F.conv2d(F.pad(target01, (1, 1, 1, 1), mode='reflect'), weight, groups=channels)
+        return F.l1_loss(pred_lap, target_lap)
+
+
+class HighPassLoss(nn.Module):
+    def __init__(self, kernel_size: int = 9):
+        super().__init__()
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(f'highpass kernel_size must be an odd integer >= 3, got {kernel_size}')
+        self.kernel_size = int(kernel_size)
+
+    def _highpass(self, x: torch.Tensor) -> torch.Tensor:
+        x01 = (x.float() + 1.0) * 0.5
+        padding = self.kernel_size // 2
+        smooth = F.avg_pool2d(
+            F.pad(x01, (padding, padding, padding, padding), mode='reflect'),
+            kernel_size=self.kernel_size,
+            stride=1,
+        )
+        return x01 - smooth
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.l1_loss(self._highpass(pred), self._highpass(target))
+
+
 class VGG16PerceptualLoss(nn.Module):
     def __init__(
         self,
@@ -374,6 +421,8 @@ def compute_stage1_loss(
     args,
     sobel_loss_fn: Optional[nn.Module],
     perceptual_loss_fn: Optional[nn.Module],
+    laplacian_loss_fn: Optional[nn.Module] = None,
+    highpass_loss_fn: Optional[nn.Module] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     zero = recon.new_zeros(())
     if vq_loss.ndim > 0:
@@ -390,11 +439,15 @@ def compute_stage1_loss(
             l1_loss = F.l1_loss(recon.detach(), target)
     sobel_loss = sobel_loss_fn(recon, target) if sobel_loss_fn is not None else zero
     perceptual_loss = perceptual_loss_fn(recon, target) if perceptual_loss_fn is not None else zero
+    laplacian_loss = laplacian_loss_fn(recon, target) if laplacian_loss_fn is not None else zero
+    highpass_loss = highpass_loss_fn(recon, target) if highpass_loss_fn is not None else zero
     total_loss = (
         args.mse_weight * mse_loss
         + args.l1_weight * l1_loss
         + args.sobel_weight * sobel_loss
         + args.perceptual_weight * perceptual_loss
+        + getattr(args, 'laplacian_weight', 0.0) * laplacian_loss
+        + getattr(args, 'highpass_weight', 0.0) * highpass_loss
         + args.vq_weight * vq_loss
     )
     return total_loss, {
@@ -403,12 +456,23 @@ def compute_stage1_loss(
         'l1_loss': l1_loss,
         'sobel_loss': sobel_loss,
         'perceptual_loss': perceptual_loss,
+        'laplacian_loss': laplacian_loss,
+        'highpass_loss': highpass_loss,
         'vq_loss': vq_loss,
     }
 
 
 def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[str, object]) -> Dict[str, float]:
-    keys = ['total_loss', 'mse_loss', 'l1_loss', 'sobel_loss', 'perceptual_loss', 'vq_loss']
+    keys = [
+        'total_loss',
+        'mse_loss',
+        'l1_loss',
+        'sobel_loss',
+        'perceptual_loss',
+        'laplacian_loss',
+        'highpass_loss',
+        'vq_loss',
+    ]
     values = torch.stack([loss_dict[key].detach().float() for key in keys])
     if dist_info['distributed']:
         varsr_dist.allreduce(values)
@@ -457,9 +521,14 @@ def main():
     parser.add_argument('--lora_rank', type=int, default=16)
     parser.add_argument('--lora_alpha', type=int, default=16)
     parser.add_argument('--lora_dropout', type=float, default=0.0)
+    parser.add_argument('--lora_target_include', type=str, default='')
+    parser.add_argument('--lora_target_exclude', type=str, default='')
     parser.add_argument('--mse_weight', type=float, default=0.0)
     parser.add_argument('--l1_weight', type=float, default=1.0)
     parser.add_argument('--sobel_weight', type=float, default=0.5)
+    parser.add_argument('--laplacian_weight', type=float, default=0.0)
+    parser.add_argument('--highpass_weight', type=float, default=0.0)
+    parser.add_argument('--highpass_kernel_size', type=int, default=9)
     parser.add_argument('--perceptual_weight', type=float, default=0.1)
     parser.add_argument('--perceptual_type', choices=('vgg16', 'none'), default='vgg16')
     parser.add_argument('--perceptual_layers', type=str, default='3_8_15')
@@ -523,6 +592,8 @@ def main():
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
+        lora_target_include=parse_pattern_list(args.lora_target_include),
+        lora_target_exclude=parse_pattern_list(args.lora_target_exclude),
     )
     vae.to(device)
     vae.train()
@@ -549,6 +620,8 @@ def main():
     vae = maybe_wrap_ddp(vae, args, dist_info)
     sobel_loss_fn = SobelGradientLoss().to(device) if args.sobel_weight > 0 else None
     perceptual_loss_fn = build_perceptual_loss(args, device)
+    laplacian_loss_fn = LaplacianLoss().to(device) if args.laplacian_weight > 0 else None
+    highpass_loss_fn = HighPassLoss(args.highpass_kernel_size).to(device) if args.highpass_weight > 0 else None
     writer = None
     if is_main and not args.no_tensorboard:
         if SummaryWriter is None:
@@ -566,6 +639,9 @@ def main():
                     'mse_weight': args.mse_weight,
                     'l1_weight': args.l1_weight,
                     'sobel_weight': args.sobel_weight,
+                    'laplacian_weight': args.laplacian_weight,
+                    'highpass_weight': args.highpass_weight,
+                    'highpass_kernel_size': args.highpass_kernel_size,
                     'perceptual_weight': args.perceptual_weight,
                     'perceptual_type': args.perceptual_type,
                     'perceptual_layers': args.perceptual_layers,
@@ -615,6 +691,8 @@ def main():
                     args=args,
                     sobel_loss_fn=sobel_loss_fn,
                     perceptual_loss_fn=perceptual_loss_fn,
+                    laplacian_loss_fn=laplacian_loss_fn,
+                    highpass_loss_fn=highpass_loss_fn,
                 )
             scaler.scale(loss).backward()
             if args.grad_clip > 0:
@@ -634,6 +712,8 @@ def main():
                         'l1': f'{log_values["l1_loss"]:.4f}',
                         'sobel': f'{log_values["sobel_loss"]:.4f}',
                         'perc': f'{log_values["perceptual_loss"]:.4f}',
+                        'lap': f'{log_values["laplacian_loss"]:.4f}',
+                        'hp': f'{log_values["highpass_loss"]:.4f}',
                         'vq': f'{log_values["vq_loss"]:.4f}',
                     })
                     with loss_log_path.open('a') as handle:

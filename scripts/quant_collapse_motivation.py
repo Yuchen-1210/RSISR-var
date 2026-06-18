@@ -334,6 +334,88 @@ class AliasCollector:
         return np.concatenate(self.features, axis=0), np.concatenate(self.token_ids, axis=0), self.patches
 
 
+class ResidualTsneCollector:
+    def __init__(self, scale_indices: Sequence[int], max_samples_per_scale: int):
+        self.scale_indices = tuple(sorted(set(int(idx) for idx in scale_indices)))
+        self.max_samples_per_scale = int(max_samples_per_scale)
+        self.features: Dict[int, List[np.ndarray]] = {idx: [] for idx in self.scale_indices}
+        self.distances: Dict[int, List[np.ndarray]] = {idx: [] for idx in self.scale_indices}
+
+    def size(self, scale_index: int) -> int:
+        return int(sum(arr.shape[0] for arr in self.features.get(scale_index, [])))
+
+    def add(self, scale_index: int, vectors: torch.Tensor, distances: torch.Tensor):
+        if scale_index not in self.features or self.max_samples_per_scale <= 0:
+            return
+        remaining = self.max_samples_per_scale - self.size(scale_index)
+        if remaining <= 0:
+            return
+        take = min(remaining, int(vectors.shape[0]))
+        if take <= 0:
+            return
+        indices = torch.randperm(vectors.shape[0], device=vectors.device)[:take]
+        self.features[scale_index].append(vectors[indices].detach().cpu().float().numpy())
+        self.distances[scale_index].append(distances[indices].detach().cpu().float().numpy())
+
+    def feature_arrays(self) -> Dict[int, np.ndarray]:
+        output = {}
+        for scale_index, chunks in self.features.items():
+            if chunks:
+                output[scale_index] = np.concatenate(chunks, axis=0)
+        return output
+
+    def distance_arrays(self) -> Dict[int, np.ndarray]:
+        output = {}
+        for scale_index, chunks in self.distances.items():
+            if chunks:
+                output[scale_index] = np.concatenate(chunks, axis=0)
+        return output
+
+
+def parse_int_indices(value: str) -> Tuple[int, ...]:
+    return tuple(int(x) for x in value.replace("-", "_").split("_") if x)
+
+
+def collect_residual_tsne_batch(args, vae: VQVAE, f_BChw: torch.Tensor, collector: ResidualTsneCollector):
+    if not collector.scale_indices:
+        return
+    B, C, H, W = f_BChw.shape
+    quantizer = vae.quantize
+    f_rest = f_BChw.detach().clone()
+    patch_nums = parse_patch_nums(args.patch_nums)
+    patch_hws = [(pn, pn) for pn in patch_nums]
+    SN = len(patch_hws)
+    embedding = quantizer.embedding.weight
+
+    for si, (ph, pw) in enumerate(patch_hws):
+        if si != SN - 1:
+            z_NC = F.interpolate(f_rest, size=(ph, pw), mode="area").permute(0, 2, 3, 1).reshape(-1, C)
+        else:
+            z_NC = f_rest.permute(0, 2, 3, 1).reshape(-1, C)
+
+        if quantizer.using_znorm:
+            z_norm = F.normalize(z_NC, dim=-1)
+            code_norm = F.normalize(embedding.data, dim=-1)
+            sims = z_norm @ code_norm.T
+            max_sims, idx_N = torch.max(sims, dim=1)
+            nearest_distance = 1.0 - max_sims
+        else:
+            d_no_grad = torch.sum(z_NC.square(), dim=1, keepdim=True) + torch.sum(embedding.data.square(), dim=1)
+            d_no_grad.addmm_(z_NC, embedding.data.T, alpha=-2, beta=1)
+            min_dist_sq, idx_N = torch.min(d_no_grad, dim=1)
+            nearest_distance = min_dist_sq.clamp_min(0).sqrt()
+
+        collector.add(si, z_NC, nearest_distance)
+
+        idx_Bhw = idx_N.view(B, ph, pw)
+        if si != SN - 1:
+            h_BChw = F.interpolate(embedding[idx_Bhw].permute(0, 3, 1, 2), size=(H, W), mode="bicubic").contiguous()
+            h_BChw = quantizer.quant_resi[si / (SN - 1)](h_BChw)
+        else:
+            h_BChw = embedding[idx_Bhw].permute(0, 3, 1, 2).contiguous()
+        f_rest.sub_(h_BChw)
+
+
 def process_domain(
     args,
     model_name: str,
@@ -360,6 +442,10 @@ def process_domain(
     codebook = vae.quantize.embedding.weight.detach()
     feature_chunks: List[torch.Tensor] = []
     distance_chunks: List[torch.Tensor] = []
+    residual_collector = ResidualTsneCollector(
+        parse_int_indices(args.residual_tsne_scales),
+        args.residual_tsne_max_samples_per_domain,
+    )
     alias_collector = AliasCollector(
         max_samples=args.alias_max_samples,
         samples_per_image=args.alias_samples_per_image,
@@ -409,6 +495,8 @@ def process_domain(
                 sampled = sample_feature_vectors(f, args.features_per_image)
                 distance_chunks.append(nearest_code_distances(sampled, codebook, args.distance_chunk_size))
                 feature_chunks.append(sampled.detach().cpu().float())
+                if not args.disable_residual_tsne:
+                    collect_residual_tsne_batch(args, vae, f, residual_collector)
 
             if collect_aliasing:
                 final_tokens = idx_n_list[-1].reshape(images.shape[0], patch_nums[-1], patch_nums[-1])
@@ -443,6 +531,8 @@ def process_domain(
         "fft_radius": radius,
         "metrics": metrics,
         "alias": alias_collector,
+        "residual_features": residual_collector.feature_arrays(),
+        "residual_distances": residual_collector.distance_arrays(),
     }
 
 
@@ -495,7 +585,7 @@ def plot_tsne(args, natural_features: np.ndarray, remote_features: np.ndarray, c
             label=label,
         )
         start += count
-    ax.set_title("Feature distribution vs. pretrained VQ codebook", fontsize=12)
+    ax.set_title("Full z_e vs. codebook (diagnostic only, not residual lookup space)", fontsize=10)
     ax.set_xlabel("t-SNE 1")
     ax.set_ylabel("t-SNE 2")
     ax.grid(True, linewidth=0.4, color="#dddddd")
@@ -503,6 +593,112 @@ def plot_tsne(args, natural_features: np.ndarray, remote_features: np.ndarray, c
     fig.tight_layout()
     fig.savefig(args.output_dir / "fig_tsne_feature_island.png")
     plt.close(fig)
+
+
+def plot_residual_tsne(
+    args,
+    natural_residuals: Dict[int, np.ndarray],
+    remote_residuals: Dict[int, np.ndarray],
+    codebook: np.ndarray,
+):
+    patch_nums = parse_patch_nums(args.patch_nums)
+    colors = {"ImageNet residual": "#2f6fb0", "LoveDA residual": "#2f9d63", "Codebook token": "#c7433e"}
+    markers = {"ImageNet residual": "o", "LoveDA residual": "o", "Codebook token": "x"}
+    sizes = {"ImageNet residual": 7, "LoveDA residual": 7, "Codebook token": 12}
+    outputs = {}
+
+    for scale_index in parse_int_indices(args.residual_tsne_scales):
+        if scale_index not in natural_residuals or scale_index not in remote_residuals:
+            continue
+        natural_features = cap_rows(
+            natural_residuals[scale_index],
+            args.residual_tsne_max_plot_features_per_domain,
+            args.seed + 101 + scale_index,
+        )
+        remote_features = cap_rows(
+            remote_residuals[scale_index],
+            args.residual_tsne_max_plot_features_per_domain,
+            args.seed + 201 + scale_index,
+        )
+        labels = (
+            ["ImageNet residual"] * natural_features.shape[0]
+            + ["LoveDA residual"] * remote_features.shape[0]
+            + ["Codebook token"] * codebook.shape[0]
+        )
+        data = np.concatenate([natural_features, remote_features, codebook], axis=0).astype(np.float32)
+        pca_dim = min(32, data.shape[1], data.shape[0] - 1)
+        if pca_dim >= 2 and data.shape[1] > pca_dim:
+            data_for_tsne = PCA(n_components=pca_dim, random_state=args.seed).fit_transform(data)
+        else:
+            data_for_tsne = data
+        perplexity = min(30.0, max(5.0, (data_for_tsne.shape[0] - 1) / 3.0))
+        points = TSNE(
+            n_components=2,
+            perplexity=perplexity,
+            init="pca",
+            learning_rate="auto",
+            random_state=args.seed,
+        ).fit_transform(data_for_tsne)
+
+        fig, ax = plt.subplots(figsize=(7.2, 6.2), dpi=180)
+        start = 0
+        for label in ("ImageNet residual", "LoveDA residual", "Codebook token"):
+            count = labels.count(label)
+            subset = points[start : start + count]
+            ax.scatter(
+                subset[:, 0],
+                subset[:, 1],
+                s=sizes[label],
+                c=colors[label],
+                marker=markers[label],
+                alpha=0.62 if label != "Codebook token" else 0.82,
+                linewidths=0.5,
+                label=label,
+            )
+            start += count
+        patch_num = patch_nums[scale_index] if scale_index < len(patch_nums) else "?"
+        ax.set_title(f"Residual f_rest vs. codebook at scale {scale_index} ({patch_num}x{patch_num})", fontsize=11)
+        ax.set_xlabel("t-SNE 1")
+        ax.set_ylabel("t-SNE 2")
+        ax.grid(True, linewidth=0.4, color="#dddddd")
+        ax.legend(frameon=True, fontsize=9)
+        fig.tight_layout()
+        out_path = args.output_dir / f"fig_residual_tsne_scale_{scale_index}.png"
+        fig.savefig(out_path)
+        plt.close(fig)
+        outputs[f"fig_residual_tsne_scale_{scale_index}"] = str(out_path)
+    return outputs
+
+
+def summarize_residual_distances(
+    natural_distances: Dict[int, np.ndarray],
+    remote_distances: Dict[int, np.ndarray],
+    patch_nums: Sequence[int],
+) -> List[Dict]:
+    rows = []
+    for scale_index in sorted(set(natural_distances) | set(remote_distances)):
+        natural_values = natural_distances.get(scale_index)
+        remote_values = remote_distances.get(scale_index)
+        if natural_values is None or remote_values is None or natural_values.size == 0 or remote_values.size == 0:
+            continue
+        natural_threshold = float(np.quantile(natural_values, 0.95))
+        patch_num = patch_nums[scale_index] if scale_index < len(patch_nums) else None
+        for domain_name, values in (("ImageNet", natural_values), ("LoveDA", remote_values)):
+            rows.append(
+                {
+                    "scale_index": int(scale_index),
+                    "patch_num": int(patch_num) if patch_num is not None else None,
+                    "domain": domain_name,
+                    "num_residual_samples": int(values.shape[0]),
+                    "mean_nearest_code_distance": float(np.mean(values)),
+                    "median_nearest_code_distance": float(np.median(values)),
+                    "p90_nearest_code_distance": float(np.quantile(values, 0.90)),
+                    "p95_nearest_code_distance": float(np.quantile(values, 0.95)),
+                    "imagenet_p95_threshold": natural_threshold,
+                    "fraction_beyond_imagenet_p95": float(np.mean(values > natural_threshold)),
+                }
+            )
+    return rows
 
 
 def plot_usage(args, usage_series: Dict[str, np.ndarray]):
@@ -679,6 +875,10 @@ def main():
     parser.add_argument("--remote_max_images", type=int, default=0, help="0 means all LoveDA images.")
     parser.add_argument("--features_per_image", type=int, default=8)
     parser.add_argument("--max_tsne_features_per_domain", type=int, default=5000)
+    parser.add_argument("--disable_residual_tsne", action="store_true")
+    parser.add_argument("--residual_tsne_scales", type=str, default="0_4_7_9")
+    parser.add_argument("--residual_tsne_max_samples_per_domain", type=int, default=6000)
+    parser.add_argument("--residual_tsne_max_plot_features_per_domain", type=int, default=5000)
     parser.add_argument("--distance_chunk_size", type=int, default=4096)
     parser.add_argument("--fft_bins", type=int, default=128)
     parser.add_argument("--alias_max_samples", type=int, default=5000)
@@ -769,8 +969,14 @@ def main():
             row["imagenet_loveda_js_divergence"] = base_js
 
     distance_rows = summarize_distances(natural_result["distances"], remote_result["distances"])
+    residual_distance_rows = summarize_residual_distances(
+        natural_result["residual_distances"],
+        remote_result["residual_distances"],
+        parse_patch_nums(args.patch_nums),
+    )
     alias_rows = analyze_aliasing(args, remote_result["alias"])
     write_rows_csv(args.output_dir / "domain_distance_summary.csv", distance_rows)
+    write_rows_csv(args.output_dir / "residual_distance_summary.csv", residual_distance_rows)
     write_rows_csv(args.output_dir / "aliasing_summary.csv", alias_rows)
 
     del base_vae
@@ -812,6 +1018,14 @@ def main():
                 torch.cuda.empty_cache()
 
     plot_tsne(args, natural_result["features"], remote_result["features"], base_codebook)
+    residual_tsne_outputs = {}
+    if not args.disable_residual_tsne:
+        residual_tsne_outputs = plot_residual_tsne(
+            args,
+            natural_result["residual_features"],
+            remote_result["residual_features"],
+            base_codebook,
+        )
     plot_usage(args, usage_series)
     plot_fft(args, fft_plot_rows)
 
@@ -824,15 +1038,18 @@ def main():
         "base_codebook_shape": list(base_codebook.shape),
         "metrics": metrics_rows,
         "domain_distance": distance_rows,
+        "residual_distance": residual_distance_rows,
         "aliasing_top_tokens": alias_rows[:20],
         "outputs": {
             "fig_tsne_feature_island": str(args.output_dir / "fig_tsne_feature_island.png"),
+            **residual_tsne_outputs,
             "fig_code_usage_rank": str(args.output_dir / "fig_code_usage_rank.png"),
             "fig_code_usage_pareto": str(args.output_dir / "fig_code_usage_pareto.png"),
             "fig_fft_energy_spectrum": str(args.output_dir / "fig_fft_energy_spectrum.png"),
             "fig_aliasing_token_patches": str(args.output_dir / "fig_aliasing_token_patches.png"),
             "metrics_summary_csv": str(args.output_dir / "metrics_summary.csv"),
             "domain_distance_summary_csv": str(args.output_dir / "domain_distance_summary.csv"),
+            "residual_distance_summary_csv": str(args.output_dir / "residual_distance_summary.csv"),
             "fft_energy_summary_csv": str(args.output_dir / "fft_energy_summary.csv"),
         },
     }

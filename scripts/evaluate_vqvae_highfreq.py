@@ -32,6 +32,15 @@ def parse_patch_nums(value: str) -> Tuple[int, ...]:
     return tuple(int(x) for x in value.replace("-", "_").split("_") if x)
 
 
+def parse_pattern_list(value) -> Tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (list, tuple)):
+        return tuple(str(item) for item in value if str(item))
+    normalized = str(value).replace(";", ",").replace("|", ",")
+    return tuple(item.strip() for item in normalized.split(",") if item.strip())
+
+
 def discover_images(root: Path) -> List[Path]:
     preferred = sorted(p for p in root.glob("*/images_png/*") if p.suffix.lower() in IMG_EXTENSIONS)
     if preferred:
@@ -62,10 +71,10 @@ class ImagePathDataset(Dataset):
 def load_state_payload(path: Path):
     checkpoint = torch.load(path, map_location="cpu")
     state_dict = checkpoint.get("trainer", {}).get("vae_local", checkpoint)
-    return state_dict
+    return checkpoint, state_dict
 
 
-def build_vae(args, checkpoint_path: Path, vocab_size: int) -> VQVAE:
+def build_plain_vae(args, checkpoint_path: Path, vocab_size: int):
     vae = VQVAE(
         vocab_size=vocab_size,
         z_channels=args.z_channels,
@@ -74,8 +83,53 @@ def build_vae(args, checkpoint_path: Path, vocab_size: int) -> VQVAE:
         share_quant_resi=args.share_quant_resi,
         v_patch_nums=parse_patch_nums(args.patch_nums),
     )
-    state_dict = load_state_payload(checkpoint_path)
+    checkpoint, state_dict = load_state_payload(checkpoint_path)
     vae.load_state_dict(state_dict, strict=True)
+    return vae, {
+        "checkpoint": checkpoint,
+        "loaded_strict": True,
+        "old_codebook_prefix_drift_max_abs": None,
+    }
+
+
+def build_stage1_vae(args, checkpoint_path: Path):
+    vae, base_info = build_plain_vae(args, args.base_vae_ckpt, args.old_vocab_size)
+    base_codebook_prefix = vae.quantize.embedding.weight.detach().clone()
+    checkpoint, state_dict = load_state_payload(checkpoint_path)
+    checkpoint_args = checkpoint.get("args", {}) if isinstance(checkpoint, dict) else {}
+    target_include = parse_pattern_list(args.lora_target_include or checkpoint_args.get("lora_target_include", ""))
+    target_exclude = parse_pattern_list(args.lora_target_exclude or checkpoint_args.get("lora_target_exclude", ""))
+    lora_rank = args.lora_rank if args.lora_rank is not None else int(checkpoint_args.get("lora_rank", 16))
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else int(checkpoint_args.get("lora_alpha", lora_rank))
+    lora_dropout = (
+        args.lora_dropout if args.lora_dropout is not None else float(checkpoint_args.get("lora_dropout", 0.0))
+    )
+    setup_report = vae.prepare_codebook_decoder_lora_stage1(
+        args.kmeans_centers,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        lora_target_include=target_include,
+        lora_target_exclude=target_exclude,
+    )
+    vae.load_state_dict(state_dict, strict=True)
+    prefix_drift = (
+        vae.quantize.embedding.weight[: args.old_vocab_size].detach().cpu() - base_codebook_prefix
+    ).abs().max().item()
+    return vae, {
+        "checkpoint": checkpoint,
+        "loaded_strict": True,
+        "old_codebook_prefix_drift_max_abs": float(prefix_drift),
+        "stage1_setup_report": setup_report,
+        "base_load_info": {k: v for k, v in base_info.items() if k != "checkpoint"},
+    }
+
+
+def build_vae(args, checkpoint_path: Path, vocab_size: int) -> VQVAE:
+    if args.model_kind == "stage1":
+        vae, _load_info = build_stage1_vae(args, checkpoint_path)
+    else:
+        vae, _load_info = build_plain_vae(args, checkpoint_path, vocab_size)
     return vae
 
 
@@ -335,6 +389,14 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate VQ-VAE high-frequency retention for codebook diagnostics.")
     parser.add_argument("--data_root", type=Path, default=Path("/mnt/sata1/ssd2/yc/code/VARSR-f2clean/datasets/LoveDA/Train"))
     parser.add_argument("--base_vae_ckpt", type=Path, default=Path("/mnt/sata1/ssd2/yc/code/VARSR-f2clean/checkpoints/VQVAE.pth"))
+    parser.add_argument("--model_kind", choices=("plain", "stage1"), default="plain")
+    parser.add_argument("--kmeans_centers", type=Path, default=Path("results/codebook_expansion/kmeans_1024_centers_fullfeat_sample524k.pt"))
+    parser.add_argument("--old_vocab_size", type=int, default=4096)
+    parser.add_argument("--lora_rank", type=int, default=None)
+    parser.add_argument("--lora_alpha", type=int, default=None)
+    parser.add_argument("--lora_dropout", type=float, default=None)
+    parser.add_argument("--lora_target_include", type=str, default="")
+    parser.add_argument("--lora_target_exclude", type=str, default="")
     parser.add_argument(
         "--output_dir",
         type=Path,
