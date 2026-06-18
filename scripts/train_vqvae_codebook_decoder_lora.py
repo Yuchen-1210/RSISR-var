@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import time
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', '0,1')
+allowed_devices = {'0', '1'}
+requested_devices = {item.strip() for item in visible_devices.split(',') if item.strip()}
+if requested_devices and not requested_devices.issubset(allowed_devices):
+    raise RuntimeError(f'Only GPU 0 and 1 are allowed, got CUDA_VISIBLE_DEVICES={visible_devices!r}')
+os.environ['CUDA_VISIBLE_DEVICES'] = visible_devices or '0,1'
+# This machine has repeatedly hit NCCL hangs on local 0/1 DDP runs. Keep these
+# overridable via the shell, but default to the stable path for this experiment.
+os.environ.setdefault('NCCL_P2P_DISABLE', '1')
+os.environ.setdefault('NCCL_IB_DISABLE', '1')
+os.environ.setdefault('TORCH_NCCL_ASYNC_ERROR_HANDLING', '1')
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from PIL import Image
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+from torch.utils.data.distributed import DistributedSampler
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torchvision import transforms
+from torchvision.models import VGG16_Weights, vgg16
+from torchvision.transforms import InterpolationMode
+from torchvision.utils import save_image
+from tqdm import tqdm
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:
+    SummaryWriter = None
+
+from models import VQVAE
+import dist as varsr_dist
+
+IMG_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff', '.webp'}
+
+
+def parse_patch_nums(value: str) -> Tuple[int, ...]:
+    return tuple(int(x) for x in value.replace('-', '_').split('_') if x)
+
+
+def parse_int_tuple(value: str) -> Tuple[int, ...]:
+    return tuple(int(x) for x in value.replace('-', '_').split('_') if x)
+
+
+def parse_float_tuple(value: str) -> Tuple[float, ...]:
+    return tuple(float(x) for x in value.replace('-', '_').split('_') if x)
+
+
+def unwrap_model(model: nn.Module) -> nn.Module:
+    return model.module if isinstance(model, (nn.DataParallel, DDP)) else model
+
+
+def freeze_encoder(model: nn.Module):
+    unwrap_model(model).freeze_encoder()
+
+
+def restore_frozen_codebook_prefix(model: nn.Module):
+    unwrap_model(model).restore_frozen_codebook_prefix()
+
+
+def maybe_wrap_data_parallel(model: nn.Module, args, device: torch.device) -> Tuple[nn.Module, List[int]]:
+    if device.type != 'cuda' or args.multi_gpu != 'data_parallel':
+        return model, []
+    visible_count = torch.cuda.device_count()
+    requested_ids = list(parse_int_tuple(args.data_parallel_device_ids))
+    usable_ids = [idx for idx in requested_ids if 0 <= idx < visible_count]
+    if args.multi_gpu == 'auto' and len(usable_ids) < 2:
+        return model, []
+    if len(usable_ids) < 2:
+        raise RuntimeError(
+            f'DataParallel requires at least 2 visible CUDA devices, got visible_count={visible_count}, '
+            f'requested={requested_ids}. Check CUDA_VISIBLE_DEVICES.'
+        )
+    primary = device.index if device.index is not None else usable_ids[0]
+    if primary not in usable_ids:
+        usable_ids = [primary] + usable_ids
+    return nn.DataParallel(model, device_ids=usable_ids, output_device=primary), usable_ids
+
+
+def setup_distributed(args) -> Dict[str, object]:
+    env_world_size = int(os.environ.get('WORLD_SIZE', '1'))
+    use_ddp = args.multi_gpu == 'ddp' or (args.multi_gpu == 'auto' and env_world_size > 1)
+    if args.multi_gpu == 'ddp' and env_world_size <= 1:
+        raise RuntimeError('DDP requires torchrun. Use torchrun --nproc_per_node=2 or set --multi_gpu none.')
+    if use_ddp:
+        if not torch.cuda.is_available():
+            raise RuntimeError('DDP requires CUDA devices.')
+        varsr_dist.initialize(backend=args.dist_backend, timeout=args.dist_timeout_minutes)
+        local_rank = varsr_dist.get_local_rank()
+        device = torch.device('cuda', local_rank)
+        return {
+            'distributed': True,
+            'rank': varsr_dist.get_rank(),
+            'local_rank': local_rank,
+            'world_size': varsr_dist.get_world_size(),
+            'device': device,
+            'is_main': varsr_dist.is_master(),
+        }
+
+    device = torch.device(args.device)
+    if device.type == 'cuda':
+        torch.cuda.set_device(device)
+    return {
+        'distributed': False,
+        'rank': 0,
+        'local_rank': device.index if device.index is not None else 0,
+        'world_size': 1,
+        'device': device,
+        'is_main': True,
+    }
+
+
+def maybe_wrap_ddp(model: nn.Module, args, dist_info: Dict[str, object]) -> nn.Module:
+    if not dist_info['distributed']:
+        return model
+    local_rank = int(dist_info['local_rank'])
+    return DDP(
+        model,
+        device_ids=[local_rank],
+        output_device=local_rank,
+        broadcast_buffers=False,
+        find_unused_parameters=args.ddp_find_unused_parameters,
+    )
+
+
+def discover_images(root: Path) -> List[Path]:
+    preferred = sorted(p for p in root.glob('*/images_png/*') if p.suffix.lower() in IMG_EXTENSIONS)
+    if preferred:
+        return preferred
+    return sorted(p for p in root.rglob('*') if p.is_file() and p.suffix.lower() in IMG_EXTENSIONS)
+
+
+class RemoteImageDataset(Dataset):
+    def __init__(self, image_paths: Sequence[Path], image_size: int, random_crop: bool, random_flip: bool):
+        self.image_paths = list(image_paths)
+        self.image_size = image_size
+        self.random_crop = random_crop
+        self.random_flip = transforms.RandomHorizontalFlip(p=0.5) if random_flip else None
+        self.resize_square = transforms.Resize((image_size, image_size), interpolation=InterpolationMode.LANCZOS)
+        self.resize_short = transforms.Resize(image_size, interpolation=InterpolationMode.LANCZOS)
+        self.center_crop = transforms.CenterCrop(image_size)
+        self.random_crop_transform = transforms.RandomCrop(image_size)
+        self.to_tensor = transforms.ToTensor()
+
+    def __len__(self):
+        return len(self.image_paths)
+
+    def __getitem__(self, index):
+        path = self.image_paths[index]
+        with Image.open(path) as image:
+            image = image.convert('RGB')
+            if min(image.size) < self.image_size:
+                image = self.resize_square(image)
+            elif self.random_crop:
+                image = self.random_crop_transform(image)
+            else:
+                image = self.center_crop(self.resize_short(image))
+            if self.random_flip is not None:
+                image = self.random_flip(image)
+            tensor = self.to_tensor(image) * 2.0 - 1.0
+        return tensor, str(path)
+
+
+def load_vae(args):
+    vae = VQVAE(
+        vocab_size=args.vocab_size,
+        z_channels=args.z_channels,
+        ch=args.ch,
+        test_mode=True,
+        share_quant_resi=args.share_quant_resi,
+        v_patch_nums=parse_patch_nums(args.patch_nums),
+    )
+    checkpoint = torch.load(args.vae_ckpt, map_location='cpu')
+    state_dict = checkpoint.get('trainer', {}).get('vae_local', checkpoint)
+    vae.load_state_dict(state_dict, strict=True)
+    return vae
+
+
+def denorm(x: torch.Tensor) -> torch.Tensor:
+    return (x.detach().float().clamp(-1, 1) + 1.0) * 0.5
+
+
+def load_eval_image(path: Path, image_size: int) -> torch.Tensor:
+    resize_square = transforms.Resize((image_size, image_size), interpolation=InterpolationMode.LANCZOS)
+    resize_short = transforms.Resize(image_size, interpolation=InterpolationMode.LANCZOS)
+    center_crop = transforms.CenterCrop(image_size)
+    to_tensor = transforms.ToTensor()
+    with Image.open(path) as image:
+        image = image.convert('RGB')
+        if min(image.size) < image_size:
+            image = resize_square(image)
+        else:
+            image = center_crop(resize_short(image))
+        return to_tensor(image) * 2.0 - 1.0
+
+
+def evenly_spaced_indices(num_items: int, count: int) -> List[int]:
+    if count <= 0 or num_items <= 0:
+        return []
+    count = min(count, num_items)
+    if count == 1:
+        return [num_items // 2]
+    indices = [round(i * (num_items - 1) / (count - 1)) for i in range(count)]
+    deduped = []
+    seen = set()
+    for index in indices:
+        if index in seen:
+            for candidate in range(num_items):
+                if candidate not in seen:
+                    index = candidate
+                    break
+        seen.add(index)
+        deduped.append(index)
+    return deduped
+
+
+def load_or_create_fixed_preview_paths(args, image_paths: Sequence[Path]) -> List[Path]:
+    if args.preview_images <= 0 or args.preview_source != 'fixed':
+        return []
+    manifest = args.preview_manifest
+    if manifest.is_file():
+        with manifest.open() as handle:
+            payload = json.load(handle)
+        raw_paths = payload.get('preview_paths', payload if isinstance(payload, list) else [])
+        preview_paths = [Path(path) for path in raw_paths[:args.preview_images]]
+        missing = [str(path) for path in preview_paths if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(f'fixed preview manifest contains missing files: {missing[:5]}')
+        return preview_paths
+
+    indices = evenly_spaced_indices(len(image_paths), args.preview_images)
+    preview_paths = [image_paths[index] for index in indices]
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    with manifest.open('w') as handle:
+        json.dump({
+            'data_root': str(args.data_root),
+            'image_size': args.image_size,
+            'selection': 'evenly_spaced_sorted_paths',
+            'indices': indices,
+            'preview_paths': [str(path) for path in preview_paths],
+        }, handle, indent=2)
+    return preview_paths
+
+
+def build_fixed_preview_batch(preview_paths: Sequence[Path], image_size: int, device: torch.device) -> Optional[torch.Tensor]:
+    if not preview_paths:
+        return None
+    batch = torch.stack([load_eval_image(path, image_size) for path in preview_paths], dim=0)
+    return batch.to(device, non_blocking=True)
+
+
+@torch.no_grad()
+def render_preview_grid(
+    vae: VQVAE,
+    images: torch.Tensor,
+    recon: torch.Tensor,
+    fixed_preview_batch: Optional[torch.Tensor],
+    preview_images: int,
+) -> torch.Tensor:
+    if fixed_preview_batch is None:
+        count = min(preview_images, images.shape[0])
+        return torch.cat([images[:count], recon[:count]], dim=0)
+
+    was_training = vae.training
+    vae.eval()
+    preview_recon, _usages, _vq_loss = vae(fixed_preview_batch)
+    if was_training:
+        vae.train()
+        freeze_encoder(vae)
+    return torch.cat([fixed_preview_batch, preview_recon], dim=0)
+
+
+class SobelGradientLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        sobel_x = torch.tensor(
+            [[1, 0, -1], [2, 0, -2], [1, 0, -1]],
+            dtype=torch.float32,
+        ).view(1, 1, 3, 3) / 4.0
+        sobel_y = torch.tensor(
+            [[1, 2, 1], [0, 0, 0], [-1, -2, -1]],
+            dtype=torch.float32,
+        ).view(1, 1, 3, 3) / 4.0
+        self.register_buffer('sobel_x', sobel_x)
+        self.register_buffer('sobel_y', sobel_y)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred01 = (pred.float() + 1.0) * 0.5
+        target01 = (target.float() + 1.0) * 0.5
+        channels = pred01.shape[1]
+        weight_x = self.sobel_x.repeat(channels, 1, 1, 1)
+        weight_y = self.sobel_y.repeat(channels, 1, 1, 1)
+        pred_pad = F.pad(pred01, (1, 1, 1, 1), mode='reflect')
+        target_pad = F.pad(target01, (1, 1, 1, 1), mode='reflect')
+        pred_gx = F.conv2d(pred_pad, weight_x, groups=channels)
+        pred_gy = F.conv2d(pred_pad, weight_y, groups=channels)
+        target_gx = F.conv2d(target_pad, weight_x, groups=channels)
+        target_gy = F.conv2d(target_pad, weight_y, groups=channels)
+        return F.l1_loss(pred_gx, target_gx) + F.l1_loss(pred_gy, target_gy)
+
+
+class VGG16PerceptualLoss(nn.Module):
+    def __init__(
+        self,
+        layer_ids: Sequence[int] = (3, 8, 15),
+        layer_weights: Sequence[float] = (1.0, 1.0, 1.0),
+        resize: int = 224,
+    ):
+        super().__init__()
+        if len(layer_ids) != len(layer_weights):
+            raise ValueError(f'perceptual layer count ({len(layer_ids)}) must match weight count ({len(layer_weights)})')
+        if not layer_ids:
+            raise ValueError('at least one perceptual layer is required')
+        self.layer_ids = tuple(layer_ids)
+        self.layer_weights = {int(layer): float(weight) for layer, weight in zip(layer_ids, layer_weights)}
+        self.weight_sum = max(sum(abs(weight) for weight in self.layer_weights.values()), 1e-12)
+        self.resize = resize
+        max_layer = max(self.layer_ids)
+        self.features = vgg16(weights=VGG16_Weights.IMAGENET1K_V1).features[:max_layer + 1].eval()
+        for param in self.features.parameters():
+            param.requires_grad_(False)
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1))
+
+    def _prepare(self, x: torch.Tensor) -> torch.Tensor:
+        x = (x.float() + 1.0) * 0.5
+        if self.resize > 0 and (x.shape[-2] != self.resize or x.shape[-1] != self.resize):
+            x = F.interpolate(x, size=(self.resize, self.resize), mode='bilinear', align_corners=False)
+        return (x - self.mean) / self.std
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=pred.device.type, enabled=False):
+            pred_feat = self._prepare(pred)
+            target_feat = self._prepare(target.detach())
+            loss = pred_feat.new_zeros(())
+            for layer_idx, layer in enumerate(self.features):
+                pred_feat = layer(pred_feat)
+                target_feat = layer(target_feat)
+                if layer_idx in self.layer_weights:
+                    loss = loss + self.layer_weights[layer_idx] * F.l1_loss(pred_feat, target_feat)
+            return loss / self.weight_sum
+
+
+def build_perceptual_loss(args, device: torch.device) -> Optional[nn.Module]:
+    if args.perceptual_weight <= 0 or args.perceptual_type == 'none':
+        return None
+    if args.perceptual_type != 'vgg16':
+        raise ValueError(f'unsupported perceptual_type: {args.perceptual_type}')
+    perceptual = VGG16PerceptualLoss(
+        layer_ids=parse_int_tuple(args.perceptual_layers),
+        layer_weights=parse_float_tuple(args.perceptual_layer_weights),
+        resize=args.perceptual_resize,
+    )
+    return perceptual.to(device).eval()
+
+
+def compute_stage1_loss(
+    recon: torch.Tensor,
+    target: torch.Tensor,
+    vq_loss: torch.Tensor,
+    args,
+    sobel_loss_fn: Optional[nn.Module],
+    perceptual_loss_fn: Optional[nn.Module],
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    zero = recon.new_zeros(())
+    if vq_loss.ndim > 0:
+        vq_loss = vq_loss.mean()
+    if args.mse_weight != 0:
+        mse_loss = F.mse_loss(recon, target)
+    else:
+        with torch.no_grad():
+            mse_loss = F.mse_loss(recon.detach(), target)
+    if args.l1_weight != 0:
+        l1_loss = F.l1_loss(recon, target)
+    else:
+        with torch.no_grad():
+            l1_loss = F.l1_loss(recon.detach(), target)
+    sobel_loss = sobel_loss_fn(recon, target) if sobel_loss_fn is not None else zero
+    perceptual_loss = perceptual_loss_fn(recon, target) if perceptual_loss_fn is not None else zero
+    total_loss = (
+        args.mse_weight * mse_loss
+        + args.l1_weight * l1_loss
+        + args.sobel_weight * sobel_loss
+        + args.perceptual_weight * perceptual_loss
+        + args.vq_weight * vq_loss
+    )
+    return total_loss, {
+        'total_loss': total_loss,
+        'mse_loss': mse_loss,
+        'l1_loss': l1_loss,
+        'sobel_loss': sobel_loss,
+        'perceptual_loss': perceptual_loss,
+        'vq_loss': vq_loss,
+    }
+
+
+def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[str, object]) -> Dict[str, float]:
+    keys = ['total_loss', 'mse_loss', 'l1_loss', 'sobel_loss', 'perceptual_loss', 'vq_loss']
+    values = torch.stack([loss_dict[key].detach().float() for key in keys])
+    if dist_info['distributed']:
+        varsr_dist.allreduce(values)
+        values /= int(dist_info['world_size'])
+    return {key: float(value.item()) for key, value in zip(keys, values)}
+
+
+def save_checkpoint(path: Path, vae: VQVAE, optimizer, args, report, global_step: int, epoch: int):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    restore_frozen_codebook_prefix(vae)
+    torch.save({
+        'epoch': epoch,
+        'global_step': global_step,
+        'trainer': {'vae_local': unwrap_model(vae).state_dict()},
+        'optimizer': optimizer.state_dict(),
+        'stage1_report': report,
+        'args': vars(args),
+    }, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Stage-1 VQ-VAE tuning: frozen encoder, expanded codebook, decoder LoRA.')
+    parser.add_argument('--data_root', type=Path, default=Path('/mnt/sata1/ssd2/yc/code/VARSR-f2clean/datasets/LoveDA/Train'))
+    parser.add_argument('--vae_ckpt', type=Path, default=Path('/mnt/sata1/ssd2/yc/code/VARSR-f2clean/checkpoints/VQVAE.pth'))
+    parser.add_argument('--kmeans_centers', type=Path, default=Path('results/codebook_expansion/_organized_20260618/03_checkpoints_and_centers/kmeans_1024_centers_fullfeat_sample524k.pt'))
+    parser.add_argument('--output_dir', type=Path, default=Path('results/codebook_expansion/stage1_decoder_lora_loveda_5120_l1_sobel_vgg_fixedpreview'))
+    parser.add_argument('--image_size', type=int, default=512)
+    parser.add_argument('--batch_size', type=int, default=4)
+    parser.add_argument('--num_workers', type=int, default=4)
+    parser.add_argument('--epochs', type=int, default=5)
+    parser.add_argument('--lr', type=float, default=1e-4)
+    parser.add_argument('--weight_decay', type=float, default=0.0)
+    parser.add_argument('--grad_clip', type=float, default=1.0)
+    parser.add_argument('--amp', choices=('none', 'fp16', 'bf16'), default='fp16')
+    parser.add_argument('--device', type=str, default='cuda:0' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--multi_gpu', choices=('auto', 'none', 'ddp', 'data_parallel'), default='auto')
+    parser.add_argument('--data_parallel_device_ids', type=str, default='0_1')
+    parser.add_argument('--dist_backend', type=str, default='nccl')
+    parser.add_argument('--dist_timeout_minutes', type=int, default=30)
+    parser.add_argument('--ddp_find_unused_parameters', action='store_true')
+    parser.add_argument('--patch_nums', type=str, default='1_2_3_4_6_9_13_18_24_32')
+    parser.add_argument('--vocab_size', type=int, default=4096)
+    parser.add_argument('--z_channels', type=int, default=32)
+    parser.add_argument('--ch', type=int, default=160)
+    parser.add_argument('--share_quant_resi', type=int, default=4)
+    parser.add_argument('--lora_rank', type=int, default=16)
+    parser.add_argument('--lora_alpha', type=int, default=16)
+    parser.add_argument('--lora_dropout', type=float, default=0.0)
+    parser.add_argument('--mse_weight', type=float, default=0.0)
+    parser.add_argument('--l1_weight', type=float, default=1.0)
+    parser.add_argument('--sobel_weight', type=float, default=0.5)
+    parser.add_argument('--perceptual_weight', type=float, default=0.1)
+    parser.add_argument('--perceptual_type', choices=('vgg16', 'none'), default='vgg16')
+    parser.add_argument('--perceptual_layers', type=str, default='3_8_15')
+    parser.add_argument('--perceptual_layer_weights', type=str, default='1_1_1')
+    parser.add_argument('--perceptual_resize', type=int, default=224)
+    parser.add_argument('--vq_weight', type=float, default=1.0)
+    parser.add_argument('--random_crop', action='store_true')
+    parser.add_argument('--no_random_flip', action='store_true')
+    parser.add_argument('--no_tensorboard', action='store_true')
+    parser.add_argument('--max_images', type=int, default=0)
+    parser.add_argument('--log_every', type=int, default=20)
+    parser.add_argument('--save_every', type=int, default=1000)
+    parser.add_argument('--preview_every', type=int, default=500)
+    parser.add_argument('--preview_images', type=int, default=4)
+    parser.add_argument('--preview_source', choices=('fixed', 'train_batch'), default='fixed')
+    parser.add_argument('--preview_manifest', type=Path, default=Path('results/codebook_expansion/_organized_20260618/fixed_preview_images.json'))
+    parser.add_argument('--seed', type=int, default=0)
+    args = parser.parse_args()
+
+    dist_info = setup_distributed(args)
+    device = dist_info['device']
+    rank = int(dist_info['rank'])
+    is_main = bool(dist_info['is_main'])
+
+    torch.manual_seed(args.seed + rank)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed + rank)
+
+    image_paths = discover_images(args.data_root)
+    if args.max_images > 0:
+        image_paths = image_paths[:args.max_images]
+    if not image_paths:
+        raise FileNotFoundError(f'no images found under {args.data_root}')
+
+    dataset = RemoteImageDataset(
+        image_paths,
+        image_size=args.image_size,
+        random_crop=args.random_crop,
+        random_flip=not args.no_random_flip,
+    )
+    sampler = DistributedSampler(
+        dataset,
+        num_replicas=int(dist_info['world_size']),
+        rank=rank,
+        shuffle=True,
+        drop_last=True,
+    ) if dist_info['distributed'] else None
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+        drop_last=True,
+    )
+
+    vae = load_vae(args)
+    report = vae.prepare_codebook_decoder_lora_stage1(
+        args.kmeans_centers,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+    )
+    vae.to(device)
+    vae.train()
+    freeze_encoder(vae)
+
+    trainable = [(name, param) for name, param in vae.named_parameters() if param.requires_grad]
+    if not trainable:
+        raise RuntimeError('no trainable parameters found after stage1 setup')
+    optimizer = torch.optim.AdamW([param for _, param in trainable], lr=args.lr, weight_decay=args.weight_decay)
+
+    fixed_preview_paths = []
+    fixed_preview_batch = None
+    if is_main:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        preview_dir = args.output_dir / 'previews'
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        fixed_preview_paths = load_or_create_fixed_preview_paths(args, image_paths)
+        fixed_preview_batch = build_fixed_preview_batch(fixed_preview_paths, args.image_size, device)
+        if fixed_preview_batch is not None:
+            with (args.output_dir / 'fixed_preview_paths.json').open('w') as handle:
+                json.dump([str(path) for path in fixed_preview_paths], handle, indent=2)
+            save_image(denorm(fixed_preview_batch), args.output_dir / 'fixed_preview_originals.png', nrow=len(fixed_preview_paths))
+    vae, data_parallel_device_ids = maybe_wrap_data_parallel(vae, args, device)
+    vae = maybe_wrap_ddp(vae, args, dist_info)
+    sobel_loss_fn = SobelGradientLoss().to(device) if args.sobel_weight > 0 else None
+    perceptual_loss_fn = build_perceptual_loss(args, device)
+    writer = None
+    if is_main and not args.no_tensorboard:
+        if SummaryWriter is None:
+            print('TensorBoard is unavailable; continuing without event logging.')
+        else:
+            writer = SummaryWriter(log_dir=str(args.output_dir / 'tensorboard'))
+    loss_log_path = args.output_dir / 'loss_log.jsonl'
+    if is_main:
+        with (args.output_dir / 'stage1_setup.json').open('w') as handle:
+            json.dump({
+                'report': report,
+                'trainable_parameters': [name for name, _ in trainable],
+                'num_trainable_parameters': sum(param.numel() for _, param in trainable),
+                'loss_config': {
+                    'mse_weight': args.mse_weight,
+                    'l1_weight': args.l1_weight,
+                    'sobel_weight': args.sobel_weight,
+                    'perceptual_weight': args.perceptual_weight,
+                    'perceptual_type': args.perceptual_type,
+                    'perceptual_layers': args.perceptual_layers,
+                    'perceptual_layer_weights': args.perceptual_layer_weights,
+                    'perceptual_resize': args.perceptual_resize,
+                    'vq_weight': args.vq_weight,
+                },
+                'preview_config': {
+                    'preview_source': args.preview_source,
+                    'preview_manifest': str(args.preview_manifest),
+                    'preview_image_paths': [str(path) for path in fixed_preview_paths],
+                },
+                'parallel_config': {
+                    'multi_gpu': args.multi_gpu,
+                    'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES'),
+                    'torch_cuda_device_count': torch.cuda.device_count() if torch.cuda.is_available() else 0,
+                    'distributed': bool(dist_info['distributed']),
+                    'rank': rank,
+                    'world_size': int(dist_info['world_size']),
+                    'data_parallel_device_ids': data_parallel_device_ids,
+                },
+                'args': {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+            }, handle, indent=2)
+
+    use_amp = args.amp != 'none' and device.type == 'cuda'
+    amp_dtype = torch.float16 if args.amp == 'fp16' else torch.bfloat16
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp and args.amp == 'fp16')
+    global_step = 0
+    start_time = time.time()
+
+    for epoch in range(args.epochs):
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        vae.train()
+        freeze_encoder(vae)
+        pbar = tqdm(loader, desc=f'epoch {epoch + 1}/{args.epochs}', disable=not is_main)
+        for images, _paths in pbar:
+            images = images.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            amp_context = torch.autocast(device_type='cuda', dtype=amp_dtype) if use_amp else nullcontext()
+            with amp_context:
+                recon, _usages, vq_loss = vae(images)
+                loss, loss_dict = compute_stage1_loss(
+                    recon=recon,
+                    target=images,
+                    vq_loss=vq_loss,
+                    args=args,
+                    sobel_loss_fn=sobel_loss_fn,
+                    perceptual_loss_fn=perceptual_loss_fn,
+                )
+            scaler.scale(loss).backward()
+            if args.grad_clip > 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_([param for _, param in trainable], args.grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+            restore_frozen_codebook_prefix(vae)
+
+            global_step += 1
+            if args.log_every > 0 and global_step % args.log_every == 0:
+                log_values = loss_dict_to_log_values(loss_dict, dist_info)
+                if is_main:
+                    pbar.set_postfix({
+                        'loss': f'{log_values["total_loss"]:.4f}',
+                        'mse': f'{log_values["mse_loss"]:.4f}',
+                        'l1': f'{log_values["l1_loss"]:.4f}',
+                        'sobel': f'{log_values["sobel_loss"]:.4f}',
+                        'perc': f'{log_values["perceptual_loss"]:.4f}',
+                        'vq': f'{log_values["vq_loss"]:.4f}',
+                    })
+                    with loss_log_path.open('a') as handle:
+                        handle.write(json.dumps({'step': global_step, 'epoch': epoch, **log_values}) + '\n')
+                    if writer is not None:
+                        for key, value in log_values.items():
+                            writer.add_scalar(f'loss/{key}', value, global_step)
+            if is_main and args.preview_every > 0 and global_step % args.preview_every == 0:
+                preview_nrow = fixed_preview_batch.shape[0] if fixed_preview_batch is not None else min(args.preview_images, images.shape[0])
+                grid = render_preview_grid(
+                    vae=vae,
+                    images=images,
+                    recon=recon,
+                    fixed_preview_batch=fixed_preview_batch,
+                    preview_images=args.preview_images,
+                )
+                save_image(denorm(grid), preview_dir / f'step_{global_step:07d}.png', nrow=preview_nrow)
+            if is_main and args.save_every > 0 and global_step % args.save_every == 0:
+                save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch)
+
+    if is_main:
+        save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, args.epochs)
+    if writer is not None:
+        writer.close()
+    elapsed = (time.time() - start_time) / 3600.0
+    if is_main:
+        print(f'finished stage1 training: steps={global_step}, elapsed_hours={elapsed:.2f}, ckpt={args.output_dir / "stage1-last.pth"}')
+    if dist_info['distributed']:
+        varsr_dist.barrier()
+        varsr_dist.finalize()
+
+
+if __name__ == '__main__':
+    main()

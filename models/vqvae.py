@@ -4,6 +4,7 @@ References:
 - GumbelQuantize: https://github.com/CompVis/taming-transformers/blob/3ba01b241669f5ade541ce990f7650a3b8f65318/taming/modules/vqvae/quantize.py#L213
 - VQVAE (VQModel): https://github.com/CompVis/stable-diffusion/blob/21f890f9da3cfbeaba8e2ac3c425ee9e998d5229/ldm/models/autoencoder.py#L14
 """
+import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -11,6 +12,29 @@ import torch.nn as nn
 
 from .basic_vae import Decoder, Encoder
 from .quant import VectorQuantizer2
+
+
+def _find_lora_target_modules(module: nn.Module) -> List[str]:
+    return [
+        name for name, child in module.named_modules()
+        if name and isinstance(child, (nn.Conv2d, nn.Linear))
+    ]
+
+
+def _load_codebook_vectors(vectors_or_path: Union[str, os.PathLike, torch.Tensor]) -> torch.Tensor:
+    if torch.is_tensor(vectors_or_path):
+        return vectors_or_path
+    if not isinstance(vectors_or_path, (str, os.PathLike)):
+        raise TypeError(f'expected a tensor or path, got {type(vectors_or_path)!r}')
+    payload = torch.load(vectors_or_path, map_location='cpu')
+    if torch.is_tensor(payload):
+        return payload
+    if isinstance(payload, dict):
+        for key in ('centers', 'cluster_centers', 'cluster_centers_', 'kmeans_centers', 'codebook_centers'):
+            value = payload.get(key)
+            if torch.is_tensor(value):
+                return value
+    raise KeyError(f'could not find codebook centers tensor in {vectors_or_path}')
 
 
 class VQVAE(nn.Module):
@@ -38,7 +62,7 @@ class VQVAE(nn.Module):
         ddconfig.pop('double_z', None)  # only KL-VAE should use double_z=True
         self.encoder = Encoder(double_z=False, **ddconfig)
         self.decoder = Decoder(**ddconfig)
-        
+
         self.vocab_size = vocab_size
         self.downsample = 2 ** (len(ddconfig['ch_mult'])-1)
         self.quantize: VectorQuantizer2 = VectorQuantizer2(
@@ -47,25 +71,115 @@ class VQVAE(nn.Module):
         )
         self.quant_conv = torch.nn.Conv2d(self.Cvae, self.Cvae, quant_conv_ks, stride=1, padding=quant_conv_ks//2)
         self.post_quant_conv = torch.nn.Conv2d(self.Cvae, self.Cvae, quant_conv_ks, stride=1, padding=quant_conv_ks//2)
-        
+
         if self.test_mode:
             self.eval()
             [p.requires_grad_(False) for p in self.parameters()]
-    
+
+    def encode_to_ze(self, inp: torch.Tensor, apply_quant_conv: bool = True) -> torch.Tensor:
+        z_e = self.encoder(inp)
+        return self.quant_conv(z_e) if apply_quant_conv else z_e
+
+    def expand_codebook(self, new_vectors: torch.Tensor, freeze_old: bool = True) -> Tuple[int, int]:
+        old_vocab_size, new_vocab_size = self.quantize.expand_codebook(new_vectors, freeze_old=freeze_old)
+        self.V = self.vocab_size = new_vocab_size
+        return old_vocab_size, new_vocab_size
+
+    def freeze_encoder(self):
+        self.encoder.eval()
+        for param in self.encoder.parameters():
+            param.requires_grad_(False)
+
+    def inject_lora_adapters(
+        self,
+        parts: Sequence[str] = ('decoder',),
+        rank: int = 16,
+        alpha: Optional[int] = None,
+        dropout: float = 0.0,
+        adapter_name: str = 'default',
+    ) -> Dict[str, List[str]]:
+        try:
+            from peft import LoraConfig
+        except ImportError as exc:
+            raise ImportError('peft is required for VQ-VAE LoRA injection; install it in the varsr env first.') from exc
+        try:
+            from peft import inject_adapter_in_model
+        except ImportError:
+            inject_adapter_in_model = None
+            from peft import get_peft_model
+        else:
+            get_peft_model = None
+
+        injected: Dict[str, List[str]] = {}
+        for part in parts:
+            if part not in {'encoder', 'decoder'}:
+                raise ValueError(f'unsupported LoRA part {part!r}; expected encoder or decoder')
+            module = getattr(self, part)
+            target_modules = _find_lora_target_modules(module)
+            if not target_modules:
+                raise ValueError(f'no Conv2d/Linear modules found under VQ-VAE {part}')
+            config = LoraConfig(
+                r=rank,
+                lora_alpha=alpha or rank,
+                lora_dropout=dropout,
+                bias='none',
+                target_modules=target_modules,
+            )
+            if inject_adapter_in_model is not None:
+                module = inject_adapter_in_model(config, module, adapter_name=adapter_name)
+            else:
+                module = get_peft_model(module, config, adapter_name=adapter_name)
+            setattr(self, part, module)
+            for name, param in module.named_parameters():
+                if 'lora_' in name:
+                    param.requires_grad_(True)
+            injected[part] = target_modules
+        return injected
+
+    def prepare_codebook_decoder_lora_stage1(
+        self,
+        kmeans_centers: Union[str, os.PathLike, torch.Tensor],
+        lora_rank: int = 16,
+        lora_alpha: Optional[int] = None,
+        lora_dropout: float = 0.0,
+        adapter_name: str = 'stage1_decoder',
+    ) -> Dict[str, Any]:
+        for param in self.parameters():
+            param.requires_grad_(False)
+        centers = _load_codebook_vectors(kmeans_centers)
+        old_vocab_size, new_vocab_size = self.expand_codebook(centers, freeze_old=True)
+        self.quantize.embedding.weight.requires_grad_(True)
+        self.freeze_encoder()
+        injected = self.inject_lora_adapters(
+            parts=('decoder',),
+            rank=lora_rank,
+            alpha=lora_alpha,
+            dropout=lora_dropout,
+            adapter_name=adapter_name,
+        )
+        return {
+            'old_vocab_size': old_vocab_size,
+            'new_vocab_size': new_vocab_size,
+            'lora_targets': injected,
+        }
+
+    def restore_frozen_codebook_prefix(self):
+        self.quantize.restore_frozen_codebook_prefix()
+
     # ===================== `forward` is only used in VAE training =====================
     def forward(self, inp, ret_usages=False):   # -> rec_B3HW, idx_N, loss
         VectorQuantizer2.forward
         f_hat, usages, vq_loss = self.quantize(self.quant_conv(self.encoder(inp)), ret_usages=ret_usages)
         return self.decoder(self.post_quant_conv(f_hat)), usages, vq_loss
     # ===================== `forward` is only used in VAE training =====================
-    
+
     def fhat_to_img(self, f_hat: torch.Tensor):
         return self.decoder(self.post_quant_conv(f_hat)).clamp_(-1, 1)
-    
-    def img_to_idxBl(self, inp_img_no_grad: torch.Tensor, v_patch_nums: Optional[Sequence[Union[int, Tuple[int, int]]]] = None) -> List[torch.LongTensor]:    # return List[Bl]
+
+    def img_to_idxBl(self, inp_img_no_grad: torch.Tensor, v_patch_nums: Optional[Sequence[Union[int, Tuple[int, int]]]] = None) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         f = self.quant_conv(self.encoder(inp_img_no_grad))
         return self.quantize.f_to_idxBl_or_fhat(f, to_fhat=False, v_patch_nums=v_patch_nums)
-    
+
     def idxBl_to_img(self, ms_idx_Bl: List[torch.Tensor], same_shape: bool, last_one=False) -> Union[List[torch.Tensor], torch.Tensor]:
         B = ms_idx_Bl[0].shape[0]
         ms_h_BChw = []
@@ -74,22 +188,34 @@ class VQVAE(nn.Module):
             pn = round(l ** 0.5)
             ms_h_BChw.append(self.quantize.embedding(idx_Bl).transpose(1, 2).view(B, self.Cvae, pn, pn))
         return self.embed_to_img(ms_h_BChw=ms_h_BChw, all_to_max_scale=same_shape, last_one=last_one)
-    
+
     def embed_to_img(self, ms_h_BChw: List[torch.Tensor], all_to_max_scale: bool, last_one=False) -> Union[List[torch.Tensor], torch.Tensor]:
         if last_one:
             return self.decoder(self.post_quant_conv(self.quantize.embed_to_fhat(ms_h_BChw, all_to_max_scale=all_to_max_scale, last_one=True))).clamp_(-1, 1)
         else:
             return [self.decoder(self.post_quant_conv(f_hat)).clamp_(-1, 1) for f_hat in self.quantize.embed_to_fhat(ms_h_BChw, all_to_max_scale=all_to_max_scale, last_one=False)]
-    
+
     def img_to_reconstructed_img(self, x, v_patch_nums: Optional[Sequence[Union[int, Tuple[int, int]]]] = None, last_one=False) -> List[torch.Tensor]:
         f = self.quant_conv(self.encoder(x))
-        ls_f_hat_BChw = self.quantize.f_to_idxBl_or_fhat(f, to_fhat=True, v_patch_nums=v_patch_nums)
+        f_hat_or_idx_Bl, _idx_N_list = self.quantize.f_to_idxBl_or_fhat(f, to_fhat=True, v_patch_nums=v_patch_nums)
+        num_scales = len(v_patch_nums or self.quantize.v_patch_nums)
+        ls_f_hat_BChw = f_hat_or_idx_Bl[:num_scales]
         if last_one:
             return self.decoder(self.post_quant_conv(ls_f_hat_BChw[-1])).clamp_(-1, 1)
         else:
             return [self.decoder(self.post_quant_conv(f_hat)).clamp_(-1, 1) for f_hat in ls_f_hat_BChw]
-    
+
     def load_state_dict(self, state_dict: Dict[str, Any], strict=True, assign=False):
-        if 'quantize.ema_vocab_hit_SV' in state_dict and state_dict['quantize.ema_vocab_hit_SV'].shape[0] != self.quantize.ema_vocab_hit_SV.shape[0]:
-            state_dict['quantize.ema_vocab_hit_SV'] = self.quantize.ema_vocab_hit_SV
+        state_dict = dict(state_dict)
+        emb_key = 'quantize.embedding.weight'
+        if emb_key in state_dict and state_dict[emb_key].shape != self.quantize.embedding.weight.shape:
+            resized = self.quantize.embedding.weight.detach().clone()
+            src = state_dict[emb_key]
+            rows = min(src.shape[0], resized.shape[0])
+            cols = min(src.shape[1], resized.shape[1])
+            resized[:rows, :cols].copy_(src[:rows, :cols])
+            state_dict[emb_key] = resized
+        ema_key = 'quantize.ema_vocab_hit_SV'
+        if ema_key in state_dict and state_dict[ema_key].shape != self.quantize.ema_vocab_hit_SV.shape:
+            state_dict[ema_key] = self.quantize.ema_vocab_hit_SV
         return super().load_state_dict(state_dict=state_dict, strict=strict, assign=assign)
