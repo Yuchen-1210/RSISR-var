@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Summarize blur-reduction training logs and evaluation metrics."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from pathlib import Path
+from statistics import mean
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+LOSS_TERMS = [
+    ("mse_loss", "mse_weight"),
+    ("l1_loss", "l1_weight"),
+    ("sobel_loss", "sobel_weight"),
+    ("perceptual_loss", "perceptual_weight"),
+    ("laplacian_loss", "laplacian_weight"),
+    ("highpass_loss", "highpass_weight"),
+    ("teacher_recon_loss", "teacher_recon_weight"),
+    ("teacher_sobel_loss", "teacher_sobel_weight"),
+    ("teacher_laplacian_loss", "teacher_laplacian_weight"),
+    ("teacher_highpass_loss", "teacher_highpass_weight"),
+    ("vq_loss", "vq_weight"),
+]
+
+
+EXPERIMENTS = [
+    {
+        "id": "10_codebook_only",
+        "label": "10 C2 codebook-only, high-frequency strong loss, 10 epochs",
+        "kind": "codebook_only",
+        "dir": "10_c2_codebook_only_hfstrong_long",
+        "setup": "codebook_only_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
+    {
+        "id": "14_decoder_lora",
+        "label": "14 C2 decoder tail LoRA, unsharp teacher 0.25, rank 4",
+        "kind": "decoder_lora",
+        "dir": "14_c2_tailblock_lora_teacher_unsharp025_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+        "checkpoint_sweep": "checkpoint_sweep/checkpoint_sweep_summary.csv",
+    },
+    {
+        "id": "16_decoder_lora_resume_lowlr",
+        "label": "16 C2 decoder tail LoRA, resume from 14, lr 1e-6, rank 4",
+        "kind": "decoder_lora_resume",
+        "dir": "16_c2_tailblock_lora_teacher_unsharp025_resume_lowlr_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
+]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path("results/codebook_expansion/blur_reduction_20260618"),
+        help="Blur-reduction result root.",
+    )
+    parser.add_argument(
+        "--c2_ref",
+        type=Path,
+        default=Path(
+            "results/codebook_expansion/_organized_20260618/06_codebook_init_diagnostics/"
+            "C2_highfreq_analysis/highfreq_summary.csv"
+        ),
+        help="ABCC2 high-frequency comparison CSV.",
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=Path,
+        default=Path("results/codebook_expansion/blur_reduction_20260618/15_training_trend_analysis"),
+    )
+    parser.add_argument("--window_rows", type=int, default=25)
+    return parser.parse_args()
+
+
+def read_jsonl(path: Path) -> list[dict[str, float | int | str]]:
+    rows = []
+    with path.open() as handle:
+        for line_no, line in enumerate(handle, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Cannot parse JSONL at {path}:{line_no}") from exc
+    if not rows:
+        raise ValueError(f"No rows found in {path}")
+    return rows
+
+
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def write_csv(path: Path, rows: list[dict[str, object]], fieldnames: list[str]) -> None:
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def load_setup(path: Path) -> dict:
+    with path.open() as handle:
+        return json.load(handle)
+
+
+def loss_config(setup: dict) -> dict[str, float]:
+    config = setup.get("loss_config", {})
+    return {key: float(config.get(key, 0.0)) for _term, key in LOSS_TERMS}
+
+
+def numeric_mean(rows: list[dict], key: str) -> float:
+    values = [float(row[key]) for row in rows if key in row and row[key] is not None]
+    if not values:
+        return 0.0
+    return mean(values)
+
+
+def weighted_terms(rows: list[dict], weights: dict[str, float]) -> dict[str, float]:
+    terms = {}
+    for loss_key, weight_key in LOSS_TERMS:
+        raw = numeric_mean(rows, loss_key)
+        weight = weights.get(weight_key, 0.0)
+        terms[f"{loss_key}_raw"] = raw
+        terms[f"{loss_key}_weighted"] = raw * weight
+    terms["weighted_total_reconstructed"] = sum(terms[f"{loss_key}_weighted"] for loss_key, _ in LOSS_TERMS)
+    terms["reconstruction_weighted"] = (
+        terms["mse_loss_weighted"]
+        + terms["l1_loss_weighted"]
+        + terms["sobel_loss_weighted"]
+        + terms["perceptual_loss_weighted"]
+        + terms["laplacian_loss_weighted"]
+        + terms["highpass_loss_weighted"]
+        + terms["teacher_recon_loss_weighted"]
+        + terms["teacher_sobel_loss_weighted"]
+        + terms["teacher_laplacian_loss_weighted"]
+        + terms["teacher_highpass_loss_weighted"]
+    )
+    total = terms["weighted_total_reconstructed"]
+    terms["vq_weighted_share"] = terms["vq_loss_weighted"] / total if total > 0 else 0.0
+    return terms
+
+
+def window_name(index: int, total: int, window_rows: int) -> str:
+    if index == 0:
+        return f"first_{window_rows}_logs"
+    if index == total - 1:
+        return f"last_{window_rows}_logs"
+    return f"window_{index}"
+
+
+def make_windows(rows: list[dict], window_rows: int) -> list[list[dict]]:
+    if len(rows) <= window_rows:
+        return [rows]
+    return [rows[:window_rows], rows[-window_rows:]]
+
+
+def summarize_loss(experiment: dict, root: Path, window_rows: int) -> tuple[list[dict], list[dict], list[dict]]:
+    exp_dir = root / experiment["dir"]
+    rows = read_jsonl(exp_dir / "loss_log.jsonl")
+    setup = load_setup(exp_dir / experiment["setup"])
+    weights = loss_config(setup)
+    trainable = setup.get("trainable_parameters") or setup.get("setup_report", {}).get("trainable_parameters", [])
+    windows = make_windows(rows, window_rows)
+
+    summary_rows = []
+    term_rows = []
+    rolling_rows = []
+
+    for i, window in enumerate(windows):
+        terms = weighted_terms(window, weights)
+        total_weighted = terms["weighted_total_reconstructed"]
+        summary = {
+            "experiment": experiment["id"],
+            "label": experiment["label"],
+            "kind": experiment["kind"],
+            "window": window_name(i, len(windows), min(window_rows, len(window))),
+            "start_step": int(window[0]["step"]),
+            "end_step": int(window[-1]["step"]),
+            "num_logs": len(window),
+            "total_loss_mean": numeric_mean(window, "total_loss"),
+            "weighted_total_reconstructed": total_weighted,
+            "reconstruction_weighted": terms["reconstruction_weighted"],
+            "vq_loss_weighted": terms["vq_loss_weighted"],
+            "vq_weighted_share": terms["vq_weighted_share"],
+            "l1_loss_mean": numeric_mean(window, "l1_loss"),
+            "sobel_loss_mean": numeric_mean(window, "sobel_loss"),
+            "laplacian_loss_mean": numeric_mean(window, "laplacian_loss"),
+            "highpass_loss_mean": numeric_mean(window, "highpass_loss"),
+            "vq_loss_mean": numeric_mean(window, "vq_loss"),
+            "new_hit_rate_mean": numeric_mean(window, "new_hit_rate") if "new_hit_rate" in window[0] else "",
+            "active_new_codes_mean": numeric_mean(window, "active_new_codes") if "active_new_codes" in window[0] else "",
+            "trainable_parameters": ";".join(trainable),
+        }
+        summary_rows.append(summary)
+
+        for loss_key, weight_key in LOSS_TERMS:
+            raw = terms[f"{loss_key}_raw"]
+            weighted = terms[f"{loss_key}_weighted"]
+            term_rows.append(
+                {
+                    "experiment": experiment["id"],
+                    "window": summary["window"],
+                    "term": loss_key,
+                    "weight_key": weight_key,
+                    "weight": weights.get(weight_key, 0.0),
+                    "raw_mean": raw,
+                    "weighted_mean": weighted,
+                    "share_of_weighted_total": weighted / total_weighted if total_weighted > 0 else 0.0,
+                }
+            )
+
+    for start in range(0, len(rows), window_rows):
+        chunk = rows[start : start + window_rows]
+        if not chunk:
+            continue
+        terms = weighted_terms(chunk, weights)
+        rolling_rows.append(
+            {
+                "experiment": experiment["id"],
+                "start_step": int(chunk[0]["step"]),
+                "end_step": int(chunk[-1]["step"]),
+                "total_loss_mean": numeric_mean(chunk, "total_loss"),
+                "reconstruction_weighted": terms["reconstruction_weighted"],
+                "vq_loss_weighted": terms["vq_loss_weighted"],
+                "vq_weighted_share": terms["vq_weighted_share"],
+                "new_hit_rate_mean": numeric_mean(chunk, "new_hit_rate") if "new_hit_rate" in chunk[0] else "",
+            }
+        )
+
+    return summary_rows, term_rows, rolling_rows
+
+
+def collect_eval_rows(root: Path, c2_ref: Path) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    if c2_ref.exists():
+        for row in read_csv_rows(c2_ref):
+            if row.get("model") in {"base_4096", "C2_residual_frest_scale_matched"}:
+                row = dict(row)
+                row["source"] = "C2_reference"
+                rows.append(row)
+    for experiment in EXPERIMENTS:
+        path = root / experiment["dir"] / experiment["eval"]
+        if path.exists():
+            for row in read_csv_rows(path):
+                row = dict(row)
+                row["source"] = experiment["id"]
+                rows.append(row)
+    sweep = root / "14_c2_tailblock_lora_teacher_unsharp025_r4/checkpoint_sweep/checkpoint_sweep_summary.csv"
+    if sweep.exists():
+        for row in read_csv_rows(sweep):
+            row = dict(row)
+            row["source"] = "14_checkpoint_sweep"
+            rows.append(row)
+    return rows
+
+
+def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
+    by_exp: dict[str, list[dict]] = {}
+    for row in rolling_rows:
+        by_exp.setdefault(str(row["experiment"]), []).append(row)
+
+    fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.0), dpi=180)
+    colors = {
+        "10_codebook_only": "#386cb0",
+        "14_decoder_lora": "#bf5b17",
+        "16_decoder_lora_resume_lowlr": "#7fc97f",
+    }
+    for exp_id, rows in by_exp.items():
+        rows = sorted(rows, key=lambda item: int(item["end_step"]))
+        x = [int(row["end_step"]) for row in rows]
+        axes[0].plot(x, [float(row["total_loss_mean"]) for row in rows], marker="o", label=exp_id, color=colors.get(exp_id))
+        axes[1].plot(
+            x,
+            [float(row["reconstruction_weighted"]) for row in rows],
+            marker="o",
+            label=exp_id,
+            color=colors.get(exp_id),
+        )
+        axes[2].plot(
+            x,
+            [float(row["vq_loss_weighted"]) for row in rows],
+            marker="o",
+            label=exp_id,
+            color=colors.get(exp_id),
+        )
+    axes[0].set_title("Total loss, window mean")
+    axes[1].set_title("Weighted reconstruction terms")
+    axes[2].set_title("Weighted VQ term")
+    for ax in axes:
+        ax.set_xlabel("Step")
+        ax.grid(True, color="#dddddd", linewidth=0.35)
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(output_dir / "fig_loss_trends_windowed.png")
+    plt.close(fig)
+
+
+def pct_change(first: float, last: float) -> float:
+    if first == 0:
+        return 0.0
+    return (last - first) / abs(first) * 100.0
+
+
+def find_eval(rows: list[dict], model: str) -> dict | None:
+    for row in rows:
+        if row.get("model") == model:
+            return row
+    return None
+
+
+def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dict]) -> None:
+    by_exp: dict[str, list[dict]] = {}
+    for row in loss_summary:
+        by_exp.setdefault(str(row["experiment"]), []).append(row)
+
+    lines = [
+        "# 训练趋势与 decoder LoRA 结论",
+        "",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、以及从第 14 组继续低学习率续训的第 16 组走势和最终指标。",
+        "",
+        "## 核心结论",
+        "",
+    ]
+
+    for exp_id, rows in by_exp.items():
+        rows = sorted(rows, key=lambda item: int(item["start_step"]))
+        first = rows[0]
+        last = rows[-1]
+        lines.extend(
+            [
+                f"### {exp_id}",
+                "",
+                f"- 首窗口 step {first['start_step']}-{first['end_step']}：total={float(first['total_loss_mean']):.6f}，"
+                f"recon_weighted={float(first['reconstruction_weighted']):.6f}，"
+                f"vq_weighted={float(first['vq_loss_weighted']):.6f}，"
+                f"vq_share={float(first['vq_weighted_share']):.2%}。",
+                f"- 末窗口 step {last['start_step']}-{last['end_step']}：total={float(last['total_loss_mean']):.6f}，"
+                f"recon_weighted={float(last['reconstruction_weighted']):.6f}，"
+                f"vq_weighted={float(last['vq_loss_weighted']):.6f}，"
+                f"vq_share={float(last['vq_weighted_share']):.2%}。",
+                f"- total loss 窗口均值变化：{pct_change(float(first['total_loss_mean']), float(last['total_loss_mean'])):.2f}%。",
+                "",
+            ]
+        )
+        if exp_id == "10_codebook_only":
+            lines.extend(
+                [
+                    "解释：codebook-only 不是只训 VQ loss。它的重建项会通过选中的 code 向量反传，但 encoder/decoder 不动；因此它能调 token 向量，却不能让 decoder 学会新的解码规则。",
+                    "",
+                ]
+            )
+        if exp_id == "14_decoder_lora":
+            lines.extend(
+                [
+                    "解释：第 14 组冻结 codebook，只训练 decoder 最尾部 3 个卷积相关的 LoRA 参数。loss 里记录了 VQ 项，但新增 token 本身没有被这组实验更新。",
+                    "",
+                ]
+            )
+        if exp_id == "16_decoder_lora_resume_lowlr":
+            lines.extend(
+                [
+                    "解释：第 16 组严格从第 14 组 `stage1-last.pth` 续训，仍然只训练同一组 decoder 尾部 LoRA；codebook、encoder、quant_conv、post_quant_conv 都保持冻结。它用于判断第 14 组是否只是训练轮数不够。",
+                    "",
+                ]
+            )
+
+    key_models = [
+        "C2_residual_frest_scale_matched",
+        "C2_codebook_only_hfstrong_long",
+        "C2_tailblock_lora_teacher_unsharp025_r4",
+        "C2_tailblock_lora_teacher_unsharp025_resume_lowlr_r4",
+        "14_last",
+    ]
+    lines.extend(["## 最终指标位置", ""])
+    for model in key_models:
+        row = find_eval(eval_rows, model)
+        if not row:
+            continue
+        lines.append(
+            f"- `{model}`：PSNR={float(row['psnr']):.4f}，SSIM={float(row['ssim']):.4f}，"
+            f"MAE={float(row['mae']):.5f}，FFT/Grad/Lap="
+            f"{float(row['fft_high_freq_retention']):.4f}/"
+            f"{float(row['grad_ratio_recon_over_orig']):.4f}/"
+            f"{float(row['lap_var_ratio_recon_over_orig']):.4f}，preview=`{row.get('preview', '')}`。"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 对下一步 decoder LoRA 的判断",
+            "",
+            "- 第 14 组 checkpoint sweep 从 500 step 到 last 基本持续改善，没有明显早停拐点。",
+            "- 第 16 组从第 14 组继续低学习率训练后，PSNR/SSIM/MAE 继续小幅改善，但 FFT/Grad 高频略低于第 14 组；这说明继续训主要优化像素/结构指标，没有进一步消除肉眼模糊。",
+            "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
+            "- 继续 decoder LoRA 仍然可以做，但不应只靠延长第 14 组；下一步如果继续做，应该改变细节约束或只做更保守的局部残差/锐化旁路，而不是扩大可训练范围。",
+            "",
+            "## 文件",
+            "",
+            "```text",
+            "loss_window_summary.csv",
+            "weighted_loss_terms.csv",
+            "loss_rolling_windows.csv",
+            "eval_key_metrics.csv",
+            "fig_loss_trends_windowed.png",
+            "```",
+            "",
+        ]
+    )
+
+    (output_dir / "README_训练趋势与LoRA结论.md").write_text("\n".join(lines))
+
+
+def main() -> None:
+    args = parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    loss_summary: list[dict] = []
+    term_rows: list[dict] = []
+    rolling_rows: list[dict] = []
+    for experiment in EXPERIMENTS:
+        summary, terms, rolling = summarize_loss(experiment, args.root, args.window_rows)
+        loss_summary.extend(summary)
+        term_rows.extend(terms)
+        rolling_rows.extend(rolling)
+
+    write_csv(
+        args.output_dir / "loss_window_summary.csv",
+        loss_summary,
+        [
+            "experiment",
+            "label",
+            "kind",
+            "window",
+            "start_step",
+            "end_step",
+            "num_logs",
+            "total_loss_mean",
+            "weighted_total_reconstructed",
+            "reconstruction_weighted",
+            "vq_loss_weighted",
+            "vq_weighted_share",
+            "l1_loss_mean",
+            "sobel_loss_mean",
+            "laplacian_loss_mean",
+            "highpass_loss_mean",
+            "vq_loss_mean",
+            "new_hit_rate_mean",
+            "active_new_codes_mean",
+            "trainable_parameters",
+        ],
+    )
+    write_csv(
+        args.output_dir / "weighted_loss_terms.csv",
+        term_rows,
+        [
+            "experiment",
+            "window",
+            "term",
+            "weight_key",
+            "weight",
+            "raw_mean",
+            "weighted_mean",
+            "share_of_weighted_total",
+        ],
+    )
+    write_csv(
+        args.output_dir / "loss_rolling_windows.csv",
+        rolling_rows,
+        [
+            "experiment",
+            "start_step",
+            "end_step",
+            "total_loss_mean",
+            "reconstruction_weighted",
+            "vq_loss_weighted",
+            "vq_weighted_share",
+            "new_hit_rate_mean",
+        ],
+    )
+
+    eval_rows = collect_eval_rows(args.root, args.c2_ref)
+    write_csv(
+        args.output_dir / "eval_key_metrics.csv",
+        eval_rows,
+        [
+            "source",
+            "model",
+            "step",
+            "psnr",
+            "ssim",
+            "mae",
+            "fft_high_freq_retention",
+            "grad_ratio_recon_over_orig",
+            "lap_var_ratio_recon_over_orig",
+            "preview",
+            "ckpt",
+        ],
+    )
+    plot_loss(args.output_dir, rolling_rows)
+    write_readme(args.output_dir, loss_summary, eval_rows)
+
+    print(
+        json.dumps(
+            {
+                "output_dir": str(args.output_dir),
+                "loss_summary": str(args.output_dir / "loss_window_summary.csv"),
+                "eval_metrics": str(args.output_dir / "eval_key_metrics.csv"),
+                "readme": str(args.output_dir / "README_训练趋势与LoRA结论.md"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

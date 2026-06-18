@@ -580,6 +580,51 @@ def save_checkpoint(path: Path, vae: VQVAE, optimizer, args, report, global_step
     }, path)
 
 
+def move_optimizer_state_to_device(optimizer, device: torch.device):
+    for state in optimizer.state.values():
+        for key, value in list(state.items()):
+            if torch.is_tensor(value):
+                state[key] = value.to(device=device)
+
+
+def load_stage1_resume_checkpoint(vae: VQVAE, optimizer, args, device: torch.device) -> Dict[str, object]:
+    if args.resume_stage1_ckpt is None:
+        return {
+            'enabled': False,
+            'checkpoint': '',
+            'loaded_strict': False,
+            'optimizer_loaded': False,
+            'source_global_step': 0,
+            'source_epoch': 0,
+        }
+
+    checkpoint = torch.load(args.resume_stage1_ckpt, map_location='cpu')
+    state_dict = checkpoint.get('trainer', {}).get('vae_local')
+    if state_dict is None:
+        raise KeyError(f'could not find trainer.vae_local in resume checkpoint: {args.resume_stage1_ckpt}')
+    ret = vae.load_state_dict(state_dict, strict=True)
+    optimizer_loaded = False
+    if args.resume_optimizer:
+        if 'optimizer' not in checkpoint:
+            raise KeyError(f'could not find optimizer state in resume checkpoint: {args.resume_stage1_ckpt}')
+        optimizer.load_state_dict(checkpoint['optimizer'])
+        move_optimizer_state_to_device(optimizer, device)
+        for group in optimizer.param_groups:
+            group['lr'] = args.lr
+        optimizer_loaded = True
+    restore_frozen_codebook_prefix(vae)
+    return {
+        'enabled': True,
+        'checkpoint': str(args.resume_stage1_ckpt),
+        'loaded_strict': len(ret.missing_keys) == 0 and len(ret.unexpected_keys) == 0,
+        'missing': list(ret.missing_keys),
+        'unexpected': list(ret.unexpected_keys),
+        'optimizer_loaded': optimizer_loaded,
+        'source_global_step': int(checkpoint.get('global_step', 0)),
+        'source_epoch': int(checkpoint.get('epoch', 0)),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description='Stage-1 VQ-VAE tuning: frozen encoder, expanded codebook, decoder LoRA.')
     parser.add_argument('--data_root', type=Path, default=Path('/mnt/sata1/ssd2/yc/code/VARSR-f2clean/datasets/LoveDA/Train'))
@@ -640,6 +685,8 @@ def main():
     parser.add_argument('--preview_images', type=int, default=4)
     parser.add_argument('--preview_source', choices=('fixed', 'train_batch'), default='fixed')
     parser.add_argument('--preview_manifest', type=Path, default=Path('results/codebook_expansion/_organized_20260618/fixed_preview_images.json'))
+    parser.add_argument('--resume_stage1_ckpt', type=Path, default=None, help='strict-load an existing stage1 checkpoint after LoRA setup')
+    parser.add_argument('--resume_optimizer', action='store_true', help='also restore optimizer state from --resume_stage1_ckpt')
     parser.add_argument('--seed', type=int, default=0)
     args = parser.parse_args()
 
@@ -701,6 +748,9 @@ def main():
     if not trainable:
         raise RuntimeError('no trainable parameters found after stage1 setup')
     optimizer = torch.optim.AdamW([param for _, param in trainable], lr=args.lr, weight_decay=args.weight_decay)
+    resume_info = load_stage1_resume_checkpoint(vae, optimizer, args, device)
+    global_step = int(resume_info['source_global_step'])
+    epoch_offset = int(resume_info['source_epoch'])
 
     fixed_preview_paths = []
     fixed_preview_batch = None
@@ -770,21 +820,22 @@ def main():
                     'world_size': int(dist_info['world_size']),
                     'data_parallel_device_ids': data_parallel_device_ids,
                 },
+                'resume_info': resume_info,
                 'args': {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
             }, handle, indent=2)
 
     use_amp = args.amp != 'none' and device.type == 'cuda'
     amp_dtype = torch.float16 if args.amp == 'fp16' else torch.bfloat16
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp and args.amp == 'fp16')
-    global_step = 0
     start_time = time.time()
 
-    for epoch in range(args.epochs):
+    for local_epoch in range(args.epochs):
+        epoch = epoch_offset + local_epoch
         if sampler is not None:
             sampler.set_epoch(epoch)
         vae.train()
         freeze_encoder(vae)
-        pbar = tqdm(loader, desc=f'epoch {epoch + 1}/{args.epochs}', disable=not is_main)
+        pbar = tqdm(loader, desc=f'epoch {local_epoch + 1}/{args.epochs} (global {epoch})', disable=not is_main)
         for images, _paths in pbar:
             images = images.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -855,7 +906,7 @@ def main():
                 save_checkpoint(args.output_dir / f'stage1-step-{global_step:07d}.pth', vae, optimizer, args, report, global_step, epoch)
 
     if is_main:
-        save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, args.epochs)
+        save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch_offset + args.epochs)
     if writer is not None:
         writer.close()
     elapsed = (time.time() - start_time) / 3600.0
