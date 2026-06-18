@@ -56,6 +56,14 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
+    {
+        "id": "17_decoder_lora_unsharp050",
+        "label": "17 C2 decoder tail LoRA, unsharp teacher 0.50, rank 4",
+        "kind": "decoder_lora",
+        "dir": "17_c2_tailblock_lora_teacher_unsharp050_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
@@ -279,6 +287,7 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "10_codebook_only": "#386cb0",
         "14_decoder_lora": "#bf5b17",
         "16_decoder_lora_resume_lowlr": "#7fc97f",
+        "17_decoder_lora_unsharp050": "#984ea3",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -331,7 +340,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、以及从第 14 组继续低学习率续训的第 16 组走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训，以及第 17 组更强锐化 teacher 的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -378,12 +387,20 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "17_decoder_lora_unsharp050":
+            lines.extend(
+                [
+                    "解释：第 17 组从同一个 C2 起点重新训练，不是从第 14 组续训。它保持相同 LoRA target 和冻结范围，只把 teacher reconstruction 的 unsharp 强度从 0.25 提到 0.50，用来判断更强锐化 teacher 是否能进一步拉高高频。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
         "C2_codebook_only_hfstrong_long",
         "C2_tailblock_lora_teacher_unsharp025_r4",
         "C2_tailblock_lora_teacher_unsharp025_resume_lowlr_r4",
+        "C2_tailblock_lora_teacher_unsharp050_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -406,6 +423,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "",
             "- 第 14 组 checkpoint sweep 从 500 step 到 last 基本持续改善，没有明显早停拐点。",
             "- 第 16 组从第 14 组继续低学习率训练后，PSNR/SSIM/MAE 继续小幅改善，但 FFT/Grad 高频略低于第 14 组；这说明继续训主要优化像素/结构指标，没有进一步消除肉眼模糊。",
+            "- 第 17 组把 sharpened teacher 从 0.25 提到 0.50 后，FFT/Grad/Lap 比第 14 组略高，PSNR/SSIM 也没有回退；它是当前高频指标最好的 decoder LoRA 折中点，但提升幅度仍然很小。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
             "- 继续 decoder LoRA 仍然可以做，但不应只靠延长第 14 组；下一步如果继续做，应该改变细节约束或只做更保守的局部残差/锐化旁路，而不是扩大可训练范围。",
             "",
