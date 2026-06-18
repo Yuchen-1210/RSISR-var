@@ -612,6 +612,7 @@ def main():
     parser.add_argument('--max_images', type=int, default=0)
     parser.add_argument('--log_every', type=int, default=20)
     parser.add_argument('--save_every', type=int, default=1000)
+    parser.add_argument('--keep_checkpoints_every', type=int, default=0, help='also keep stage1-step-XXXXXXX.pth every N steps')
     parser.add_argument('--preview_every', type=int, default=500)
     parser.add_argument('--preview_images', type=int, default=4)
     parser.add_argument('--preview_source', choices=('fixed', 'train_batch'), default='fixed')
@@ -820,6 +821,8 @@ def main():
                 save_image(denorm(grid), preview_dir / f'step_{global_step:07d}.png', nrow=preview_nrow)
             if is_main and args.save_every > 0 and global_step % args.save_every == 0:
                 save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch)
+            if is_main and args.keep_checkpoints_every > 0 and global_step % args.keep_checkpoints_every == 0:
+                save_checkpoint(args.output_dir / f'stage1-step-{global_step:07d}.pth', vae, optimizer, args, report, global_step, epoch)
 
     if is_main:
         save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, args.epochs)
