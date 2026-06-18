@@ -523,6 +523,7 @@ def main():
     parser.add_argument('--lora_dropout', type=float, default=0.0)
     parser.add_argument('--lora_target_include', type=str, default='')
     parser.add_argument('--lora_target_exclude', type=str, default='')
+    parser.add_argument('--freeze_codebook', action='store_true', help='freeze all 5120 codebook rows and train decoder LoRA only')
     parser.add_argument('--mse_weight', type=float, default=0.0)
     parser.add_argument('--l1_weight', type=float, default=1.0)
     parser.add_argument('--sobel_weight', type=float, default=0.5)
@@ -595,6 +596,9 @@ def main():
         lora_target_include=parse_pattern_list(args.lora_target_include),
         lora_target_exclude=parse_pattern_list(args.lora_target_exclude),
     )
+    report['codebook_trainable'] = not args.freeze_codebook
+    if args.freeze_codebook:
+        vae.quantize.embedding.weight.requires_grad_(False)
     vae.to(device)
     vae.train()
     freeze_encoder(vae)
@@ -636,6 +640,7 @@ def main():
                 'trainable_parameters': [name for name, _ in trainable],
                 'num_trainable_parameters': sum(param.numel() for _, param in trainable),
                 'loss_config': {
+                    'freeze_codebook': args.freeze_codebook,
                     'mse_weight': args.mse_weight,
                     'l1_weight': args.l1_weight,
                     'sobel_weight': args.sobel_weight,
