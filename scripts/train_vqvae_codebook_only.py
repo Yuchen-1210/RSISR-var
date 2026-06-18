@@ -225,6 +225,10 @@ def main():
     parser.add_argument('--perceptual_layers', type=str, default='3_8_15')
     parser.add_argument('--perceptual_layer_weights', type=str, default='1_1_1')
     parser.add_argument('--perceptual_resize', type=int, default=224)
+    parser.add_argument('--teacher_recon_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_sobel_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_laplacian_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_highpass_weight', type=float, default=0.0)
     parser.add_argument('--vq_weight', type=float, default=1.0)
     parser.add_argument('--random_crop', action='store_true')
     parser.add_argument('--no_random_flip', action='store_true')
@@ -314,6 +318,10 @@ def main():
                 'perceptual_layers': args.perceptual_layers,
                 'perceptual_layer_weights': args.perceptual_layer_weights,
                 'perceptual_resize': args.perceptual_resize,
+                'teacher_recon_weight': args.teacher_recon_weight,
+                'teacher_sobel_weight': args.teacher_sobel_weight,
+                'teacher_laplacian_weight': args.teacher_laplacian_weight,
+                'teacher_highpass_weight': args.teacher_highpass_weight,
                 'vq_weight': args.vq_weight,
                 'reconstruction_gradient_path': 'selected_codebook_embeddings_only',
             },
