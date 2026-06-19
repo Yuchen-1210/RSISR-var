@@ -24,6 +24,7 @@ LOSS_TERMS = [
     ("highpass_loss", "highpass_weight"),
     ("edge_highpass_loss", "edge_highpass_weight"),
     ("teacher_recon_loss", "teacher_recon_weight"),
+    ("teacher_lowpass_loss", "teacher_lowpass_weight"),
     ("teacher_sobel_loss", "teacher_sobel_weight"),
     ("teacher_laplacian_loss", "teacher_laplacian_weight"),
     ("teacher_highpass_loss", "teacher_highpass_weight"),
@@ -70,6 +71,14 @@ EXPERIMENTS = [
         "label": "18 C2 decoder tail LoRA, unsharp teacher 0.50 plus edge high-pass, rank 4",
         "kind": "decoder_lora",
         "dir": "18_c2_tailblock_lora_teacher_unsharp050_edgehp_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
+    {
+        "id": "19_decoder_lora_freqsplit",
+        "label": "19 C2 decoder tail LoRA, GT high-frequency plus C2 teacher low-frequency, rank 4",
+        "kind": "decoder_lora",
+        "dir": "19_c2_tailblock_lora_freqsplit_gtHF_teacherLF_r4",
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
@@ -164,6 +173,7 @@ def weighted_terms(rows: list[dict], weights: dict[str, float]) -> dict[str, flo
         + terms["highpass_loss_weighted"]
         + terms["edge_highpass_loss_weighted"]
         + terms["teacher_recon_loss_weighted"]
+        + terms["teacher_lowpass_loss_weighted"]
         + terms["teacher_sobel_loss_weighted"]
         + terms["teacher_laplacian_loss_weighted"]
         + terms["teacher_highpass_loss_weighted"]
@@ -220,6 +230,7 @@ def summarize_loss(experiment: dict, root: Path, window_rows: int) -> tuple[list
             "laplacian_loss_mean": numeric_mean(window, "laplacian_loss"),
             "highpass_loss_mean": numeric_mean(window, "highpass_loss"),
             "edge_highpass_loss_mean": numeric_mean(window, "edge_highpass_loss"),
+            "teacher_lowpass_loss_mean": numeric_mean(window, "teacher_lowpass_loss"),
             "vq_loss_mean": numeric_mean(window, "vq_loss"),
             "new_hit_rate_mean": numeric_mean(window, "new_hit_rate") if "new_hit_rate" in window[0] else "",
             "active_new_codes_mean": numeric_mean(window, "active_new_codes") if "active_new_codes" in window[0] else "",
@@ -300,6 +311,7 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "16_decoder_lora_resume_lowlr": "#7fc97f",
         "17_decoder_lora_unsharp050": "#984ea3",
         "18_decoder_lora_edgehp": "#e41a1c",
+        "19_decoder_lora_freqsplit": "#4daf4a",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -352,7 +364,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher，以及第 18 组边缘加权 high-pass 的走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass，以及第 19 组频率分离目标的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -413,6 +425,13 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "19_decoder_lora_freqsplit":
+            lines.extend(
+                [
+                    "解释：第 19 组从同一个 C2 起点重新训练，保持冻结 codebook 和 decoder 尾部 LoRA target，但把目标拆成低频贴 C2 expanded-only teacher、高频贴 GT。它用于判断能否避免像素项把 decoder 推向低通平滑。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -421,6 +440,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tailblock_lora_teacher_unsharp025_resume_lowlr_r4",
         "C2_tailblock_lora_teacher_unsharp050_r4",
         "C2_tailblock_lora_teacher_unsharp050_edgehp_r4",
+        "C2_tailblock_lora_freqsplit_gtHF_teacherLF_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -445,6 +465,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "- 第 16 组从第 14 组继续低学习率训练后，PSNR/SSIM/MAE 继续小幅改善，但 FFT/Grad 高频略低于第 14 组；这说明继续训主要优化像素/结构指标，没有进一步消除肉眼模糊。",
             "- 第 17 组把 sharpened teacher 从 0.25 提到 0.50 后，FFT/Grad/Lap 比第 14 组略高，PSNR/SSIM 也没有回退；它是当前高频指标最好的 decoder LoRA 折中点，但提升幅度仍然很小。",
             "- 第 18 组加入 edge-weighted high-pass 后，PSNR/SSIM 小幅接近第 16 组，但 FFT/Grad/Lap 低于第 17 组，也低于 C2 expanded-only；它没有通过去模糊诊断，不建议作为后续主起点。",
+            "- 第 19 组用于验证频率分离训练目标：低频由 C2 teacher 稳住，高频直接向 GT 学习。最终 PSNR/MAE 优于第 17 组，但 FFT/Grad/Lap 明显低于第 17 组和 C2 expanded-only，说明它仍然把 decoder 推向更平滑的解，不建议作为后续主起点。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
             "- 继续 decoder LoRA 仍然可以做，但不应只靠延长第 14 组；下一步如果继续做，应该改变细节约束或只做更保守的局部残差/锐化旁路，而不是扩大可训练范围。",
             "",
@@ -498,6 +519,7 @@ def main() -> None:
             "laplacian_loss_mean",
             "highpass_loss_mean",
             "edge_highpass_loss_mean",
+            "teacher_lowpass_loss_mean",
             "vq_loss_mean",
             "new_hit_rate_mean",
             "active_new_codes_mean",

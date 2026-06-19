@@ -201,6 +201,7 @@ def teacher_detail_enabled(args) -> bool:
         weight > 0
         for weight in (
             args.teacher_recon_weight,
+            args.teacher_lowpass_weight,
             args.teacher_sobel_weight,
             args.teacher_laplacian_weight,
             args.teacher_highpass_weight,
@@ -414,6 +415,26 @@ class HighPassLoss(nn.Module):
         return F.l1_loss(self._highpass(pred), self._highpass(target))
 
 
+class LowPassLoss(nn.Module):
+    def __init__(self, kernel_size: int = 15):
+        super().__init__()
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(f'lowpass kernel_size must be an odd integer >= 3, got {kernel_size}')
+        self.kernel_size = int(kernel_size)
+
+    def _lowpass(self, x: torch.Tensor) -> torch.Tensor:
+        x01 = (x.float() + 1.0) * 0.5
+        padding = self.kernel_size // 2
+        return F.avg_pool2d(
+            F.pad(x01, (padding, padding, padding, padding), mode='reflect'),
+            kernel_size=self.kernel_size,
+            stride=1,
+        )
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.l1_loss(self._lowpass(pred), self._lowpass(target))
+
+
 class EdgeWeightedHighPassLoss(nn.Module):
     def __init__(self, kernel_size: int = 9, edge_gain: float = 4.0, max_weight: float = 8.0):
         super().__init__()
@@ -526,6 +547,7 @@ def compute_stage1_loss(
     perceptual_loss_fn: Optional[nn.Module],
     laplacian_loss_fn: Optional[nn.Module] = None,
     highpass_loss_fn: Optional[nn.Module] = None,
+    teacher_lowpass_loss_fn: Optional[nn.Module] = None,
     edge_highpass_loss_fn: Optional[nn.Module] = None,
     teacher_recon: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -550,6 +572,11 @@ def compute_stage1_loss(
     if teacher_recon is not None:
         teacher_recon = teacher_recon.detach()
         teacher_recon_loss = F.l1_loss(recon, teacher_recon) if args.teacher_recon_weight > 0 else zero
+        teacher_lowpass_loss = (
+            teacher_lowpass_loss_fn(recon, teacher_recon)
+            if teacher_lowpass_loss_fn is not None and args.teacher_lowpass_weight > 0
+            else zero
+        )
         teacher_sobel_loss = sobel_loss_fn(recon, teacher_recon) if sobel_loss_fn is not None and args.teacher_sobel_weight > 0 else zero
         teacher_laplacian_loss = (
             laplacian_loss_fn(recon, teacher_recon)
@@ -563,6 +590,7 @@ def compute_stage1_loss(
         )
     else:
         teacher_recon_loss = zero
+        teacher_lowpass_loss = zero
         teacher_sobel_loss = zero
         teacher_laplacian_loss = zero
         teacher_highpass_loss = zero
@@ -575,6 +603,7 @@ def compute_stage1_loss(
         + getattr(args, 'highpass_weight', 0.0) * highpass_loss
         + getattr(args, 'edge_highpass_weight', 0.0) * edge_highpass_loss
         + args.teacher_recon_weight * teacher_recon_loss
+        + args.teacher_lowpass_weight * teacher_lowpass_loss
         + args.teacher_sobel_weight * teacher_sobel_loss
         + args.teacher_laplacian_weight * teacher_laplacian_loss
         + args.teacher_highpass_weight * teacher_highpass_loss
@@ -590,6 +619,7 @@ def compute_stage1_loss(
         'highpass_loss': highpass_loss,
         'edge_highpass_loss': edge_highpass_loss,
         'teacher_recon_loss': teacher_recon_loss,
+        'teacher_lowpass_loss': teacher_lowpass_loss,
         'teacher_sobel_loss': teacher_sobel_loss,
         'teacher_laplacian_loss': teacher_laplacian_loss,
         'teacher_highpass_loss': teacher_highpass_loss,
@@ -608,6 +638,7 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
         'highpass_loss',
         'edge_highpass_loss',
         'teacher_recon_loss',
+        'teacher_lowpass_loss',
         'teacher_sobel_loss',
         'teacher_laplacian_loss',
         'teacher_highpass_loss',
@@ -724,6 +755,8 @@ def main():
     parser.add_argument('--perceptual_layer_weights', type=str, default='1_1_1')
     parser.add_argument('--perceptual_resize', type=int, default=224)
     parser.add_argument('--teacher_recon_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_lowpass_weight', type=float, default=0.0)
+    parser.add_argument('--teacher_lowpass_kernel_size', type=int, default=15)
     parser.add_argument('--teacher_sobel_weight', type=float, default=0.0)
     parser.add_argument('--teacher_laplacian_weight', type=float, default=0.0)
     parser.add_argument('--teacher_highpass_weight', type=float, default=0.0)
@@ -827,6 +860,11 @@ def main():
     perceptual_loss_fn = build_perceptual_loss(args, device)
     laplacian_loss_fn = LaplacianLoss().to(device) if args.laplacian_weight > 0 or args.teacher_laplacian_weight > 0 else None
     highpass_loss_fn = HighPassLoss(args.highpass_kernel_size).to(device) if args.highpass_weight > 0 or args.teacher_highpass_weight > 0 else None
+    teacher_lowpass_loss_fn = (
+        LowPassLoss(args.teacher_lowpass_kernel_size).to(device)
+        if args.teacher_lowpass_weight > 0
+        else None
+    )
     edge_highpass_loss_fn = (
         EdgeWeightedHighPassLoss(
             kernel_size=args.highpass_kernel_size,
@@ -867,6 +905,8 @@ def main():
                     'perceptual_resize': args.perceptual_resize,
                     'teacher_enabled': teacher_vae is not None,
                     'teacher_recon_weight': args.teacher_recon_weight,
+                    'teacher_lowpass_weight': args.teacher_lowpass_weight,
+                    'teacher_lowpass_kernel_size': args.teacher_lowpass_kernel_size,
                     'teacher_sobel_weight': args.teacher_sobel_weight,
                     'teacher_laplacian_weight': args.teacher_laplacian_weight,
                     'teacher_highpass_weight': args.teacher_highpass_weight,
@@ -928,6 +968,7 @@ def main():
                     perceptual_loss_fn=perceptual_loss_fn,
                     laplacian_loss_fn=laplacian_loss_fn,
                     highpass_loss_fn=highpass_loss_fn,
+                    teacher_lowpass_loss_fn=teacher_lowpass_loss_fn,
                     edge_highpass_loss_fn=edge_highpass_loss_fn,
                     teacher_recon=teacher_recon,
                 )
@@ -952,6 +993,7 @@ def main():
                         'lap': f'{log_values["laplacian_loss"]:.4f}',
                         'hp': f'{log_values["highpass_loss"]:.4f}',
                         'ehp': f'{log_values["edge_highpass_loss"]:.4f}',
+                        'tlp': f'{log_values["teacher_lowpass_loss"]:.4f}',
                         'thp': f'{log_values["teacher_highpass_loss"]:.4f}',
                         'vq': f'{log_values["vq_loss"]:.4f}',
                     })
