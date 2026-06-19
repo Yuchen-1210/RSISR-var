@@ -220,6 +220,21 @@ def teacher_loss_enabled(args) -> bool:
     )
 
 
+def delta_teacher_loss_enabled(args) -> bool:
+    return args.delta_teacher_source != 'none' and any(
+        weight > 0
+        for weight in (
+            args.delta_l1_weight,
+            args.delta_sobel_weight,
+            args.delta_laplacian_weight,
+            args.delta_highpass_weight,
+            args.delta_local_contrast_weight,
+            args.delta_fft_highfreq_weight,
+            args.delta_magnitude_weight,
+        )
+    )
+
+
 def resolve_continuous_preserve_teacher_source(args) -> str:
     source = args.continuous_preserve_teacher_source
     return args.teacher_source if source == 'same_as_teacher' else source
@@ -509,6 +524,136 @@ class FFTHighFrequencyLoss(nn.Module):
         return F.l1_loss(pred_amp[:, mask], target_amp[:, mask])
 
 
+class RawSobelGradientLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        sobel_x = torch.tensor(
+            [[1, 0, -1], [2, 0, -2], [1, 0, -1]],
+            dtype=torch.float32,
+        ).view(1, 1, 3, 3) / 4.0
+        sobel_y = torch.tensor(
+            [[1, 2, 1], [0, 0, 0], [-1, -2, -1]],
+            dtype=torch.float32,
+        ).view(1, 1, 3, 3) / 4.0
+        self.register_buffer('sobel_x', sobel_x)
+        self.register_buffer('sobel_y', sobel_y)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred = pred.float()
+        target = target.float()
+        channels = pred.shape[1]
+        weight_x = self.sobel_x.repeat(channels, 1, 1, 1)
+        weight_y = self.sobel_y.repeat(channels, 1, 1, 1)
+        pred_pad = F.pad(pred, (1, 1, 1, 1), mode='reflect')
+        target_pad = F.pad(target, (1, 1, 1, 1), mode='reflect')
+        pred_gx = F.conv2d(pred_pad, weight_x, groups=channels)
+        pred_gy = F.conv2d(pred_pad, weight_y, groups=channels)
+        target_gx = F.conv2d(target_pad, weight_x, groups=channels)
+        target_gy = F.conv2d(target_pad, weight_y, groups=channels)
+        return F.l1_loss(pred_gx, target_gx) + F.l1_loss(pred_gy, target_gy)
+
+
+class RawLaplacianLoss(nn.Module):
+    def __init__(self):
+        super().__init__()
+        kernel = torch.tensor(
+            [[0, 1, 0], [1, -4, 1], [0, 1, 0]],
+            dtype=torch.float32,
+        ).view(1, 1, 3, 3)
+        self.register_buffer('kernel', kernel)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred = pred.float()
+        target = target.float()
+        channels = pred.shape[1]
+        weight = self.kernel.repeat(channels, 1, 1, 1)
+        pred_lap = F.conv2d(F.pad(pred, (1, 1, 1, 1), mode='reflect'), weight, groups=channels)
+        target_lap = F.conv2d(F.pad(target, (1, 1, 1, 1), mode='reflect'), weight, groups=channels)
+        return F.l1_loss(pred_lap, target_lap)
+
+
+class RawHighPassLoss(nn.Module):
+    def __init__(self, kernel_size: int = 9):
+        super().__init__()
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(f'delta highpass kernel_size must be an odd integer >= 3, got {kernel_size}')
+        self.kernel_size = int(kernel_size)
+
+    def _highpass(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        padding = self.kernel_size // 2
+        smooth = F.avg_pool2d(
+            F.pad(x, (padding, padding, padding, padding), mode='reflect'),
+            kernel_size=self.kernel_size,
+            stride=1,
+        )
+        return x - smooth
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.l1_loss(self._highpass(pred), self._highpass(target))
+
+
+class RawLocalContrastLoss(nn.Module):
+    def __init__(self, kernel_size: int = 9, eps: float = 1e-6):
+        super().__init__()
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(f'delta local_contrast kernel_size must be an odd integer >= 3, got {kernel_size}')
+        self.kernel_size = int(kernel_size)
+        self.eps = float(eps)
+
+    @staticmethod
+    def _gray(x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        if x.shape[1] == 1:
+            return x
+        return 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+
+    def _local_std(self, x: torch.Tensor) -> torch.Tensor:
+        gray = self._gray(x)
+        padding = self.kernel_size // 2
+        padded = F.pad(gray, (padding, padding, padding, padding), mode='reflect')
+        mean = F.avg_pool2d(padded, kernel_size=self.kernel_size, stride=1)
+        sq_mean = F.avg_pool2d(padded.square(), kernel_size=self.kernel_size, stride=1)
+        var = (sq_mean - mean.square()).clamp_min(0.0)
+        return torch.sqrt(var + self.eps)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.l1_loss(self._local_std(pred), self._local_std(target))
+
+
+class RawFFTHighFrequencyLoss(nn.Module):
+    def __init__(self, min_radius: float = 0.35):
+        super().__init__()
+        if not 0.0 <= min_radius <= 1.0:
+            raise ValueError(f'delta_fft_highfreq_min_radius must be in [0, 1], got {min_radius}')
+        self.min_radius = float(min_radius)
+
+    def _mask(self, height: int, width: int, device: torch.device) -> torch.Tensor:
+        fy = torch.fft.fftshift(torch.fft.fftfreq(height, d=1.0)).to(device)
+        fx = torch.fft.fftshift(torch.fft.fftfreq(width, d=1.0)).to(device)
+        yy, xx = torch.meshgrid(fy, fx, indexing='ij')
+        radius = torch.sqrt(xx.square() + yy.square())
+        radius = radius / radius.max().clamp_min(1e-12)
+        return radius >= self.min_radius
+
+    @staticmethod
+    def _gray(x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        if x.shape[1] == 1:
+            return x[:, 0]
+        return 0.299 * x[:, 0] + 0.587 * x[:, 1] + 0.114 * x[:, 2]
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pred_gray = self._gray(pred)
+        target_gray = self._gray(target)
+        pred_fft = torch.fft.fftshift(torch.fft.fft2(pred_gray, norm='ortho'), dim=(-2, -1))
+        target_fft = torch.fft.fftshift(torch.fft.fft2(target_gray, norm='ortho'), dim=(-2, -1))
+        pred_amp = torch.log1p(pred_fft.abs())
+        target_amp = torch.log1p(target_fft.abs())
+        mask = self._mask(pred_amp.shape[-2], pred_amp.shape[-1], pred_amp.device)
+        return F.l1_loss(pred_amp[:, mask], target_amp[:, mask])
+
+
 class LowPassLoss(nn.Module):
     def __init__(self, kernel_size: int = 15):
         super().__init__()
@@ -645,7 +790,13 @@ def compute_stage1_loss(
     fft_highfreq_loss_fn: Optional[nn.Module] = None,
     teacher_lowpass_loss_fn: Optional[nn.Module] = None,
     edge_highpass_loss_fn: Optional[nn.Module] = None,
+    delta_sobel_loss_fn: Optional[nn.Module] = None,
+    delta_laplacian_loss_fn: Optional[nn.Module] = None,
+    delta_highpass_loss_fn: Optional[nn.Module] = None,
+    delta_local_contrast_loss_fn: Optional[nn.Module] = None,
+    delta_fft_highfreq_loss_fn: Optional[nn.Module] = None,
     teacher_recon: Optional[torch.Tensor] = None,
+    delta_teacher_recon: Optional[torch.Tensor] = None,
     student_continuous_recon: Optional[torch.Tensor] = None,
     teacher_continuous_recon: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -715,6 +866,45 @@ def compute_stage1_loss(
         continuous_preserve_l1_loss = zero
         continuous_preserve_sobel_loss = zero
         continuous_preserve_highpass_loss = zero
+    if delta_teacher_recon is not None:
+        delta_teacher_recon = delta_teacher_recon.detach()
+        student_delta = recon - delta_teacher_recon
+        target_delta = target - delta_teacher_recon
+        delta_l1_loss = F.l1_loss(student_delta, target_delta) if args.delta_l1_weight > 0 else zero
+        delta_sobel_loss = (
+            delta_sobel_loss_fn(student_delta, target_delta)
+            if delta_sobel_loss_fn is not None and args.delta_sobel_weight > 0
+            else zero
+        )
+        delta_laplacian_loss = (
+            delta_laplacian_loss_fn(student_delta, target_delta)
+            if delta_laplacian_loss_fn is not None and args.delta_laplacian_weight > 0
+            else zero
+        )
+        delta_highpass_loss = (
+            delta_highpass_loss_fn(student_delta, target_delta)
+            if delta_highpass_loss_fn is not None and args.delta_highpass_weight > 0
+            else zero
+        )
+        delta_local_contrast_loss = (
+            delta_local_contrast_loss_fn(student_delta, target_delta)
+            if delta_local_contrast_loss_fn is not None and args.delta_local_contrast_weight > 0
+            else zero
+        )
+        delta_fft_highfreq_loss = (
+            delta_fft_highfreq_loss_fn(student_delta, target_delta)
+            if delta_fft_highfreq_loss_fn is not None and args.delta_fft_highfreq_weight > 0
+            else zero
+        )
+        delta_magnitude_loss = student_delta.abs().mean() if args.delta_magnitude_weight > 0 else zero
+    else:
+        delta_l1_loss = zero
+        delta_sobel_loss = zero
+        delta_laplacian_loss = zero
+        delta_highpass_loss = zero
+        delta_local_contrast_loss = zero
+        delta_fft_highfreq_loss = zero
+        delta_magnitude_loss = zero
     total_loss = (
         args.mse_weight * mse_loss
         + args.l1_weight * l1_loss
@@ -733,6 +923,13 @@ def compute_stage1_loss(
         + args.continuous_preserve_l1_weight * continuous_preserve_l1_loss
         + args.continuous_preserve_sobel_weight * continuous_preserve_sobel_loss
         + args.continuous_preserve_highpass_weight * continuous_preserve_highpass_loss
+        + args.delta_l1_weight * delta_l1_loss
+        + args.delta_sobel_weight * delta_sobel_loss
+        + args.delta_laplacian_weight * delta_laplacian_loss
+        + args.delta_highpass_weight * delta_highpass_loss
+        + args.delta_local_contrast_weight * delta_local_contrast_loss
+        + args.delta_fft_highfreq_weight * delta_fft_highfreq_loss
+        + args.delta_magnitude_weight * delta_magnitude_loss
         + args.vq_weight * vq_loss
     )
     return total_loss, {
@@ -754,6 +951,13 @@ def compute_stage1_loss(
         'continuous_preserve_l1_loss': continuous_preserve_l1_loss,
         'continuous_preserve_sobel_loss': continuous_preserve_sobel_loss,
         'continuous_preserve_highpass_loss': continuous_preserve_highpass_loss,
+        'delta_l1_loss': delta_l1_loss,
+        'delta_sobel_loss': delta_sobel_loss,
+        'delta_laplacian_loss': delta_laplacian_loss,
+        'delta_highpass_loss': delta_highpass_loss,
+        'delta_local_contrast_loss': delta_local_contrast_loss,
+        'delta_fft_highfreq_loss': delta_fft_highfreq_loss,
+        'delta_magnitude_loss': delta_magnitude_loss,
         'vq_loss': vq_loss,
     }
 
@@ -778,6 +982,13 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
         'continuous_preserve_l1_loss',
         'continuous_preserve_sobel_loss',
         'continuous_preserve_highpass_loss',
+        'delta_l1_loss',
+        'delta_sobel_loss',
+        'delta_laplacian_loss',
+        'delta_highpass_loss',
+        'delta_local_contrast_loss',
+        'delta_fft_highfreq_loss',
+        'delta_magnitude_loss',
         'vq_loss',
     ]
     values = torch.stack([loss_dict[key].detach().float() for key in keys])
@@ -921,6 +1132,27 @@ def main():
         help='high-pass loss for preserving the LoRA decoder continuous path',
     )
     parser.add_argument(
+        '--delta_teacher_source',
+        choices=('none', 'expanded_quantized', 'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'),
+        default='none',
+        help='Frozen baseline reconstruction used to form residual targets: recon-baseline vs gt-baseline.',
+    )
+    parser.add_argument('--delta_l1_weight', type=float, default=0.0)
+    parser.add_argument('--delta_sobel_weight', type=float, default=0.0)
+    parser.add_argument('--delta_laplacian_weight', type=float, default=0.0)
+    parser.add_argument('--delta_highpass_weight', type=float, default=0.0)
+    parser.add_argument('--delta_highpass_kernel_size', type=int, default=9)
+    parser.add_argument('--delta_local_contrast_weight', type=float, default=0.0)
+    parser.add_argument('--delta_local_contrast_kernel_size', type=int, default=9)
+    parser.add_argument('--delta_fft_highfreq_weight', type=float, default=0.0)
+    parser.add_argument('--delta_fft_highfreq_min_radius', type=float, default=0.35)
+    parser.add_argument(
+        '--delta_magnitude_weight',
+        type=float,
+        default=0.0,
+        help='Small penalty on |recon - delta_teacher_recon| to keep LoRA from rewriting the whole image.',
+    )
+    parser.add_argument(
         '--teacher_source',
         choices=('expanded_quantized', 'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'),
         default='expanded_quantized',
@@ -945,6 +1177,7 @@ def main():
     parser.add_argument('--log_every', type=int, default=20)
     parser.add_argument('--save_every', type=int, default=1000)
     parser.add_argument('--keep_checkpoints_every', type=int, default=0, help='also keep stage1-step-XXXXXXX.pth every N steps')
+    parser.add_argument('--max_steps', type=int, default=0, help='stop after this many optimizer steps; 0 means run all epochs')
     parser.add_argument('--preview_every', type=int, default=500)
     parser.add_argument('--preview_images', type=int, default=4)
     parser.add_argument('--preview_source', choices=('fixed', 'train_batch'), default='fixed')
@@ -1037,6 +1270,15 @@ def main():
             continuous_teacher_vae = build_teacher_vae(args, device, continuous_teacher_source)
     else:
         continuous_teacher_vae = None
+    if delta_teacher_loss_enabled(args):
+        if teacher_vae is not None and args.delta_teacher_source == args.teacher_source:
+            delta_teacher_vae = teacher_vae
+        elif continuous_teacher_vae is not None and args.delta_teacher_source == continuous_teacher_source:
+            delta_teacher_vae = continuous_teacher_vae
+        else:
+            delta_teacher_vae = build_teacher_vae(args, device, args.delta_teacher_source)
+    else:
+        delta_teacher_vae = None
     vae, data_parallel_device_ids = maybe_wrap_data_parallel(vae, args, device)
     vae = maybe_wrap_ddp(vae, args, dist_info)
     sobel_loss_fn = (
@@ -1075,6 +1317,23 @@ def main():
         if args.edge_highpass_weight > 0
         else None
     )
+    delta_sobel_loss_fn = RawSobelGradientLoss().to(device) if args.delta_sobel_weight > 0 else None
+    delta_laplacian_loss_fn = RawLaplacianLoss().to(device) if args.delta_laplacian_weight > 0 else None
+    delta_highpass_loss_fn = (
+        RawHighPassLoss(args.delta_highpass_kernel_size).to(device)
+        if args.delta_highpass_weight > 0
+        else None
+    )
+    delta_local_contrast_loss_fn = (
+        RawLocalContrastLoss(args.delta_local_contrast_kernel_size).to(device)
+        if args.delta_local_contrast_weight > 0
+        else None
+    )
+    delta_fft_highfreq_loss_fn = (
+        RawFFTHighFrequencyLoss(args.delta_fft_highfreq_min_radius).to(device)
+        if args.delta_fft_highfreq_weight > 0
+        else None
+    )
     writer = None
     if is_main and not args.no_tensorboard:
         if SummaryWriter is None:
@@ -1108,7 +1367,7 @@ def main():
                     'perceptual_layers': args.perceptual_layers,
                     'perceptual_layer_weights': args.perceptual_layer_weights,
                     'perceptual_resize': args.perceptual_resize,
-                    'teacher_enabled': teacher_vae is not None or continuous_teacher_vae is not None,
+                    'teacher_enabled': teacher_vae is not None or continuous_teacher_vae is not None or delta_teacher_vae is not None,
                     'teacher_loss_enabled': teacher_loss_enabled(args),
                     'teacher_recon_weight': args.teacher_recon_weight,
                     'teacher_lowpass_weight': args.teacher_lowpass_weight,
@@ -1124,6 +1383,18 @@ def main():
                     'continuous_preserve_l1_weight': args.continuous_preserve_l1_weight,
                     'continuous_preserve_sobel_weight': args.continuous_preserve_sobel_weight,
                     'continuous_preserve_highpass_weight': args.continuous_preserve_highpass_weight,
+                    'delta_teacher_enabled': delta_teacher_loss_enabled(args),
+                    'delta_teacher_source': args.delta_teacher_source,
+                    'delta_l1_weight': args.delta_l1_weight,
+                    'delta_sobel_weight': args.delta_sobel_weight,
+                    'delta_laplacian_weight': args.delta_laplacian_weight,
+                    'delta_highpass_weight': args.delta_highpass_weight,
+                    'delta_highpass_kernel_size': args.delta_highpass_kernel_size,
+                    'delta_local_contrast_weight': args.delta_local_contrast_weight,
+                    'delta_local_contrast_kernel_size': args.delta_local_contrast_kernel_size,
+                    'delta_fft_highfreq_weight': args.delta_fft_highfreq_weight,
+                    'delta_fft_highfreq_min_radius': args.delta_fft_highfreq_min_radius,
+                    'delta_magnitude_weight': args.delta_magnitude_weight,
                     'vq_weight': args.vq_weight,
                 },
                 'preview_config': {
@@ -1148,6 +1419,7 @@ def main():
     amp_dtype = torch.float16 if args.amp == 'fp16' else torch.bfloat16
     scaler = torch.cuda.amp.GradScaler(enabled=use_amp and args.amp == 'fp16')
     start_time = time.time()
+    stop_training = False
 
     for local_epoch in range(args.epochs):
         epoch = epoch_offset + local_epoch
@@ -1163,6 +1435,8 @@ def main():
             with amp_context:
                 teacher_recon = None
                 teacher_continuous_recon = None
+                delta_teacher_recon = None
+                raw_teacher_recon = None
                 if teacher_vae is not None:
                     with torch.no_grad():
                         raw_teacher_recon = teacher_reconstruct(teacher_vae, images, args.teacher_source)
@@ -1181,6 +1455,26 @@ def main():
                                 continuous_teacher_vae,
                                 images,
                                 continuous_teacher_source,
+                            )
+                if delta_teacher_vae is not None:
+                    with torch.no_grad():
+                        if (
+                            delta_teacher_vae is teacher_vae
+                            and args.delta_teacher_source == args.teacher_source
+                            and raw_teacher_recon is not None
+                        ):
+                            delta_teacher_recon = raw_teacher_recon
+                        elif (
+                            delta_teacher_vae is continuous_teacher_vae
+                            and args.delta_teacher_source == continuous_teacher_source
+                            and teacher_continuous_recon is not None
+                        ):
+                            delta_teacher_recon = teacher_continuous_recon
+                        else:
+                            delta_teacher_recon = teacher_reconstruct(
+                                delta_teacher_vae,
+                                images,
+                                args.delta_teacher_source,
                             )
                 recon, _usages, vq_loss = vae(images)
                 student_continuous_recon = (
@@ -1201,7 +1495,13 @@ def main():
                     fft_highfreq_loss_fn=fft_highfreq_loss_fn,
                     teacher_lowpass_loss_fn=teacher_lowpass_loss_fn,
                     edge_highpass_loss_fn=edge_highpass_loss_fn,
+                    delta_sobel_loss_fn=delta_sobel_loss_fn,
+                    delta_laplacian_loss_fn=delta_laplacian_loss_fn,
+                    delta_highpass_loss_fn=delta_highpass_loss_fn,
+                    delta_local_contrast_loss_fn=delta_local_contrast_loss_fn,
+                    delta_fft_highfreq_loss_fn=delta_fft_highfreq_loss_fn,
                     teacher_recon=teacher_recon,
+                    delta_teacher_recon=delta_teacher_recon,
                     student_continuous_recon=student_continuous_recon,
                     teacher_continuous_recon=teacher_continuous_recon,
                 )
@@ -1233,6 +1533,9 @@ def main():
                         'cpl1': f'{log_values["continuous_preserve_l1_loss"]:.4f}',
                         'cps': f'{log_values["continuous_preserve_sobel_loss"]:.4f}',
                         'cphp': f'{log_values["continuous_preserve_highpass_loss"]:.4f}',
+                        'dlc': f'{log_values["delta_local_contrast_loss"]:.4f}',
+                        'dfft': f'{log_values["delta_fft_highfreq_loss"]:.4f}',
+                        'dmag': f'{log_values["delta_magnitude_loss"]:.4f}',
                         'vq': f'{log_values["vq_loss"]:.4f}',
                     })
                     with loss_log_path.open('a') as handle:
@@ -1254,9 +1557,15 @@ def main():
                 save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch)
             if is_main and args.keep_checkpoints_every > 0 and global_step % args.keep_checkpoints_every == 0:
                 save_checkpoint(args.output_dir / f'stage1-step-{global_step:07d}.pth', vae, optimizer, args, report, global_step, epoch)
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                stop_training = True
+                break
+        if stop_training:
+            break
 
     if is_main:
-        save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch_offset + args.epochs)
+        final_epoch = epoch if 'epoch' in locals() else epoch_offset
+        save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, final_epoch)
     if writer is not None:
         writer.close()
     elapsed = (time.time() - start_time) / 3600.0

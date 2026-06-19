@@ -33,6 +33,13 @@ LOSS_TERMS = [
     ("continuous_preserve_l1_loss", "continuous_preserve_l1_weight"),
     ("continuous_preserve_sobel_loss", "continuous_preserve_sobel_weight"),
     ("continuous_preserve_highpass_loss", "continuous_preserve_highpass_weight"),
+    ("delta_l1_loss", "delta_l1_weight"),
+    ("delta_sobel_loss", "delta_sobel_weight"),
+    ("delta_laplacian_loss", "delta_laplacian_weight"),
+    ("delta_highpass_loss", "delta_highpass_weight"),
+    ("delta_local_contrast_loss", "delta_local_contrast_weight"),
+    ("delta_fft_highfreq_loss", "delta_fft_highfreq_weight"),
+    ("delta_magnitude_loss", "delta_magnitude_weight"),
     ("vq_loss", "vq_weight"),
 ]
 
@@ -191,6 +198,14 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "checkpoint_eval_step3000_highfreq/highfreq_summary.csv",
     },
+    {
+        "id": "33_tail2block_decoder_lora_delta_residual_hf",
+        "label": "33 C2 decoder tail-2-block LoRA with expanded-only residual FFT/local-contrast target and base continuous-path preserve, rank 4",
+        "kind": "decoder_lora_delta_residual",
+        "dir": "33_c2_tail2block_lora_delta_residual_hf_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
@@ -291,6 +306,13 @@ def weighted_terms(rows: list[dict], weights: dict[str, float]) -> dict[str, flo
         + terms["continuous_preserve_l1_loss_weighted"]
         + terms["continuous_preserve_sobel_loss_weighted"]
         + terms["continuous_preserve_highpass_loss_weighted"]
+        + terms["delta_l1_loss_weighted"]
+        + terms["delta_sobel_loss_weighted"]
+        + terms["delta_laplacian_loss_weighted"]
+        + terms["delta_highpass_loss_weighted"]
+        + terms["delta_local_contrast_loss_weighted"]
+        + terms["delta_fft_highfreq_loss_weighted"]
+        + terms["delta_magnitude_loss_weighted"]
     )
     total = terms["weighted_total_reconstructed"]
     terms["vq_weighted_share"] = terms["vq_loss_weighted"] / total if total > 0 else 0.0
@@ -346,6 +368,9 @@ def summarize_loss(experiment: dict, root: Path, window_rows: int) -> tuple[list
             "fft_highfreq_loss_mean": numeric_mean(window, "fft_highfreq_loss"),
             "edge_highpass_loss_mean": numeric_mean(window, "edge_highpass_loss"),
             "teacher_lowpass_loss_mean": numeric_mean(window, "teacher_lowpass_loss"),
+            "delta_local_contrast_loss_mean": numeric_mean(window, "delta_local_contrast_loss"),
+            "delta_fft_highfreq_loss_mean": numeric_mean(window, "delta_fft_highfreq_loss"),
+            "delta_magnitude_loss_mean": numeric_mean(window, "delta_magnitude_loss"),
             "vq_loss_mean": numeric_mean(window, "vq_loss"),
             "new_hit_rate_mean": numeric_mean(window, "new_hit_rate") if "new_hit_rate" in window[0] else "",
             "active_new_codes_mean": numeric_mean(window, "active_new_codes") if "active_new_codes" in window[0] else "",
@@ -651,6 +676,13 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "33_tail2block_decoder_lora_delta_residual_hf":
+            lines.extend(
+                [
+                    "解释：第 33 组从同一个 C2 起点重新训练，冻结全部 codebook，target 仍是最后两个 high-resolution block + conv_out。它不再把 C2 expanded-only 输出当整图 teacher，而是把它当基线图，显式比较 `recon - C2_baseline` 与 `GT - C2_baseline` 的 residual local-contrast / residual FFT 高频幅值，同时用 teacher low-pass 和 base continuous preserve 限制 LoRA 不要重写低频和连续路径。它用于验证 decoder LoRA 是否更适合只补 C2 量化路径缺失的高频残差。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -673,6 +705,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tailblock_lora_continuous_preserve_r4",
         "C2_tail2block_lora_continuous_preserve_hf_r4_long",
         "C2_tail2block_lora_continuous_preserve_gt_hf_r4_step3000",
+        "C2_tail2block_lora_delta_residual_hf_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -738,6 +771,10 @@ def main() -> None:
     term_rows: list[dict] = []
     rolling_rows: list[dict] = []
     for experiment in EXPERIMENTS:
+        loss_log = args.root / experiment["dir"] / "loss_log.jsonl"
+        setup_path = args.root / experiment["dir"] / experiment["setup"]
+        if not loss_log.exists() or not setup_path.exists():
+            continue
         summary, terms, rolling = summarize_loss(experiment, args.root, args.window_rows)
         loss_summary.extend(summary)
         term_rows.extend(terms)
@@ -766,6 +803,9 @@ def main() -> None:
             "fft_highfreq_loss_mean",
             "edge_highpass_loss_mean",
             "teacher_lowpass_loss_mean",
+            "delta_local_contrast_loss_mean",
+            "delta_fft_highfreq_loss_mean",
+            "delta_magnitude_loss_mean",
             "vq_loss_mean",
             "new_hit_rate_mean",
             "active_new_codes_mean",
