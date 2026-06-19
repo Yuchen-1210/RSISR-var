@@ -7,10 +7,10 @@ from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
 visible_devices = os.environ.get('CUDA_VISIBLE_DEVICES', '0,1')
-allowed_devices = {'0', '1'}
+allowed_devices = {'0', '1', '2'}
 requested_devices = {item.strip() for item in visible_devices.split(',') if item.strip()}
 if requested_devices and not requested_devices.issubset(allowed_devices):
-    raise RuntimeError(f'Only GPU 0 and 1 are allowed, got CUDA_VISIBLE_DEVICES={visible_devices!r}')
+    raise RuntimeError(f'Only GPU 0, 1, and 2 are allowed, got CUDA_VISIBLE_DEVICES={visible_devices!r}')
 os.environ['CUDA_VISIBLE_DEVICES'] = visible_devices or '0,1'
 
 from PIL import Image

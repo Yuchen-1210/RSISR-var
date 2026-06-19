@@ -206,6 +206,14 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
+    {
+        "id": "34_tail2block_decoder_lora_continuous_preserve_hf_lowlr_resume",
+        "label": "34 C2 decoder tail-2-block LoRA resumed from 31, low-lr stronger HF target and stronger continuous-path preserve, rank 4",
+        "kind": "decoder_lora_continuous_preserve_resume",
+        "dir": "34_c2_tail2block_lora_continuous_preserve_hf_lowlr_resume",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
