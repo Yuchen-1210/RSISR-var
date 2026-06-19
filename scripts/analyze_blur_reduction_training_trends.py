@@ -99,6 +99,14 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
+    {
+        "id": "22_decoder_lora_fftmid_strong",
+        "label": "22 C2 decoder tail LoRA, sharpened teacher plus stronger mid-high FFT amplitude, rank 4",
+        "kind": "decoder_lora",
+        "dir": "22_c2_tailblock_lora_teacher_unsharp050_fftmid100_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
@@ -333,6 +341,7 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "19_decoder_lora_freqsplit": "#4daf4a",
         "20_decoder_lora_fftamp": "#ff7f00",
         "21_decoder_lora_fftamp_strong": "#a65628",
+        "22_decoder_lora_fftmid_strong": "#f781bf",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -385,7 +394,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束，以及第 21 组更强 FFT 高频幅值约束的走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束，以及第 22 组中高频 FFT 幅值约束的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -467,6 +476,13 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "22_decoder_lora_fftmid_strong":
+            lines.extend(
+                [
+                    "解释：第 22 组从同一个 C2 起点重新训练，保持第 21 组的冻结范围、LoRA target、sharpened teacher 和 FFT 权重 1.0，只把 FFT 约束半径从 0.5 放宽到 0.35。它用于判断肉眼模糊是否主要来自中高频结构丢失，而不是只来自最高频能量不足。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -478,6 +494,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tailblock_lora_freqsplit_gtHF_teacherLF_r4",
         "C2_tailblock_lora_teacher_unsharp050_fftamp_r4",
         "C2_tailblock_lora_teacher_unsharp050_fftamp100_r4",
+        "C2_tailblock_lora_teacher_unsharp050_fftmid100_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -500,11 +517,12 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "",
             "- 第 14 组 checkpoint sweep 从 500 step 到 last 基本持续改善，没有明显早停拐点。",
             "- 第 16 组从第 14 组继续低学习率训练后，PSNR/SSIM/MAE 继续小幅改善，但 FFT/Grad 高频略低于第 14 组；这说明继续训主要优化像素/结构指标，没有进一步消除肉眼模糊。",
-            "- 第 17 组把 sharpened teacher 从 0.25 提到 0.50 后，FFT/Grad/Lap 比第 14 组略高，PSNR/SSIM 也没有回退；它是当前高频指标最好的 decoder LoRA 折中点，但提升幅度仍然很小。",
+            "- 第 17 组把 sharpened teacher 从 0.25 提到 0.50 后，FFT/Grad/Lap 比第 14 组略高，PSNR/SSIM 也没有回退；它是 20/21/22 之前的重要高频折中基线，但提升幅度仍然很小。",
             "- 第 18 组加入 edge-weighted high-pass 后，PSNR/SSIM 小幅接近第 16 组，但 FFT/Grad/Lap 低于第 17 组，也低于 C2 expanded-only；它没有通过去模糊诊断，不建议作为后续主起点。",
             "- 第 19 组用于验证频率分离训练目标：低频由 C2 teacher 稳住，高频直接向 GT 学习。最终 PSNR/MAE 优于第 17 组，但 FFT/Grad/Lap 明显低于第 17 组和 C2 expanded-only，说明它仍然把 decoder 推向更平滑的解，不建议作为后续主起点。",
             "- 第 20 组用于验证 FFT 高频幅值 loss：保持第 17 组冻结范围和 LoRA target，只额外约束高频频谱幅值。最终 FFT/Grad/Lap 小幅高于第 17 组，但 PSNR/SSIM 没有提升；它是第 21 组之前的高频基线，不是彻底解决肉眼模糊的最终方案。",
-            "- 第 21 组用于验证更强 FFT 高频幅值 loss：保持第 20 组设置，只把 FFT 高频幅值权重从 0.25 提高到 1.0。最终 FFT/Grad/Lap 继续高于第 20 组，但 PSNR/SSIM/MAE 略降；它是当前 Decoder LoRA 高频指标最高的版本，但仍然只是小幅 tradeoff。",
+            "- 第 21 组用于验证更强 FFT 高频幅值 loss：保持第 20 组设置，只把 FFT 高频幅值权重从 0.25 提高到 1.0。最终 FFT/Grad/Lap 继续高于第 20 组，但 PSNR/SSIM/MAE 略降；它是第 22 组之前的强 FFT 基线。",
+            "- 第 22 组用于验证更宽的中高频 FFT 约束：保持第 21 组设置，只把 FFT 半径从 0.5 放宽到 0.35。最终 FFT/Grad/Lap 继续小幅高于第 21 组，但 PSNR/SSIM/MAE 继续略降；它是当前 Decoder LoRA 高频指标最高的版本，但仍然只是小幅 tradeoff。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
             "- 继续 decoder LoRA 仍然可以做，但不应只靠延长第 14 组；下一步如果继续做，应该改变细节约束或只做更保守的局部残差/锐化旁路，而不是扩大可训练范围。",
             "",
