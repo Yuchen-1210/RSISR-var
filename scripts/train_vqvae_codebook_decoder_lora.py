@@ -803,23 +803,30 @@ def compute_stage1_loss(
     zero = recon.new_zeros(())
     if vq_loss.ndim > 0:
         vq_loss = vq_loss.mean()
+    target_for_main_losses = target
+    if getattr(args, 'target_unsharp_strength', 0.0) > 0.0:
+        target_for_main_losses = apply_unsharp_minus_one_to_one(
+            target,
+            strength=args.target_unsharp_strength,
+            kernel_size=args.target_unsharp_kernel_size,
+        )
     if args.mse_weight != 0:
-        mse_loss = F.mse_loss(recon, target)
+        mse_loss = F.mse_loss(recon, target_for_main_losses)
     else:
         with torch.no_grad():
             mse_loss = F.mse_loss(recon.detach(), target)
     if args.l1_weight != 0:
-        l1_loss = F.l1_loss(recon, target)
+        l1_loss = F.l1_loss(recon, target_for_main_losses)
     else:
         with torch.no_grad():
             l1_loss = F.l1_loss(recon.detach(), target)
-    sobel_loss = sobel_loss_fn(recon, target) if sobel_loss_fn is not None else zero
-    perceptual_loss = perceptual_loss_fn(recon, target) if perceptual_loss_fn is not None else zero
-    laplacian_loss = laplacian_loss_fn(recon, target) if laplacian_loss_fn is not None else zero
-    highpass_loss = highpass_loss_fn(recon, target) if highpass_loss_fn is not None else zero
-    local_contrast_loss = local_contrast_loss_fn(recon, target) if local_contrast_loss_fn is not None else zero
-    fft_highfreq_loss = fft_highfreq_loss_fn(recon, target) if fft_highfreq_loss_fn is not None else zero
-    edge_highpass_loss = edge_highpass_loss_fn(recon, target) if edge_highpass_loss_fn is not None else zero
+    sobel_loss = sobel_loss_fn(recon, target_for_main_losses) if sobel_loss_fn is not None else zero
+    perceptual_loss = perceptual_loss_fn(recon, target_for_main_losses) if perceptual_loss_fn is not None else zero
+    laplacian_loss = laplacian_loss_fn(recon, target_for_main_losses) if laplacian_loss_fn is not None else zero
+    highpass_loss = highpass_loss_fn(recon, target_for_main_losses) if highpass_loss_fn is not None else zero
+    local_contrast_loss = local_contrast_loss_fn(recon, target_for_main_losses) if local_contrast_loss_fn is not None else zero
+    fft_highfreq_loss = fft_highfreq_loss_fn(recon, target_for_main_losses) if fft_highfreq_loss_fn is not None else zero
+    edge_highpass_loss = edge_highpass_loss_fn(recon, target_for_main_losses) if edge_highpass_loss_fn is not None else zero
     if teacher_recon is not None:
         teacher_recon = teacher_recon.detach()
         teacher_recon_loss = F.l1_loss(recon, teacher_recon) if args.teacher_recon_weight > 0 else zero
@@ -869,7 +876,7 @@ def compute_stage1_loss(
     if delta_teacher_recon is not None:
         delta_teacher_recon = delta_teacher_recon.detach()
         student_delta = recon - delta_teacher_recon
-        target_delta = target - delta_teacher_recon
+        target_delta = target_for_main_losses - delta_teacher_recon
         delta_l1_loss = F.l1_loss(student_delta, target_delta) if args.delta_l1_weight > 0 else zero
         delta_sobel_loss = (
             delta_sobel_loss_fn(student_delta, target_delta)
@@ -1113,6 +1120,8 @@ def main():
     parser.add_argument('--teacher_highpass_weight', type=float, default=0.0)
     parser.add_argument('--teacher_unsharp_strength', type=float, default=0.0)
     parser.add_argument('--teacher_unsharp_kernel_size', type=int, default=9)
+    parser.add_argument('--target_unsharp_strength', type=float, default=0.0)
+    parser.add_argument('--target_unsharp_kernel_size', type=int, default=9)
     parser.add_argument(
         '--continuous_preserve_l1_weight',
         type=float,
@@ -1377,6 +1386,8 @@ def main():
                     'teacher_highpass_weight': args.teacher_highpass_weight,
                     'teacher_unsharp_strength': args.teacher_unsharp_strength,
                     'teacher_unsharp_kernel_size': args.teacher_unsharp_kernel_size,
+                    'target_unsharp_strength': args.target_unsharp_strength,
+                    'target_unsharp_kernel_size': args.target_unsharp_kernel_size,
                     'teacher_source': args.teacher_source,
                     'continuous_preserve_enabled': continuous_preserve_enabled(args),
                     'continuous_preserve_teacher_source': continuous_teacher_source,
