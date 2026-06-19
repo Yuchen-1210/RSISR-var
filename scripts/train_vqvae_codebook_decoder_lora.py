@@ -415,6 +415,34 @@ class HighPassLoss(nn.Module):
         return F.l1_loss(self._highpass(pred), self._highpass(target))
 
 
+class LocalContrastLoss(nn.Module):
+    def __init__(self, kernel_size: int = 9, eps: float = 1e-6):
+        super().__init__()
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(f'local_contrast kernel_size must be an odd integer >= 3, got {kernel_size}')
+        self.kernel_size = int(kernel_size)
+        self.eps = float(eps)
+
+    @staticmethod
+    def _gray01(x: torch.Tensor) -> torch.Tensor:
+        x01 = (x.float() + 1.0) * 0.5
+        if x01.shape[1] == 1:
+            return x01
+        return 0.299 * x01[:, 0:1] + 0.587 * x01[:, 1:2] + 0.114 * x01[:, 2:3]
+
+    def _local_std(self, x: torch.Tensor) -> torch.Tensor:
+        gray = self._gray01(x)
+        padding = self.kernel_size // 2
+        padded = F.pad(gray, (padding, padding, padding, padding), mode='reflect')
+        mean = F.avg_pool2d(padded, kernel_size=self.kernel_size, stride=1)
+        sq_mean = F.avg_pool2d(padded.square(), kernel_size=self.kernel_size, stride=1)
+        var = (sq_mean - mean.square()).clamp_min(0.0)
+        return torch.sqrt(var + self.eps)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.l1_loss(self._local_std(pred), self._local_std(target))
+
+
 class FFTHighFrequencyLoss(nn.Module):
     def __init__(self, min_radius: float = 0.5):
         super().__init__()
@@ -580,6 +608,7 @@ def compute_stage1_loss(
     perceptual_loss_fn: Optional[nn.Module],
     laplacian_loss_fn: Optional[nn.Module] = None,
     highpass_loss_fn: Optional[nn.Module] = None,
+    local_contrast_loss_fn: Optional[nn.Module] = None,
     fft_highfreq_loss_fn: Optional[nn.Module] = None,
     teacher_lowpass_loss_fn: Optional[nn.Module] = None,
     edge_highpass_loss_fn: Optional[nn.Module] = None,
@@ -602,6 +631,7 @@ def compute_stage1_loss(
     perceptual_loss = perceptual_loss_fn(recon, target) if perceptual_loss_fn is not None else zero
     laplacian_loss = laplacian_loss_fn(recon, target) if laplacian_loss_fn is not None else zero
     highpass_loss = highpass_loss_fn(recon, target) if highpass_loss_fn is not None else zero
+    local_contrast_loss = local_contrast_loss_fn(recon, target) if local_contrast_loss_fn is not None else zero
     fft_highfreq_loss = fft_highfreq_loss_fn(recon, target) if fft_highfreq_loss_fn is not None else zero
     edge_highpass_loss = edge_highpass_loss_fn(recon, target) if edge_highpass_loss_fn is not None else zero
     if teacher_recon is not None:
@@ -636,6 +666,7 @@ def compute_stage1_loss(
         + args.perceptual_weight * perceptual_loss
         + getattr(args, 'laplacian_weight', 0.0) * laplacian_loss
         + getattr(args, 'highpass_weight', 0.0) * highpass_loss
+        + getattr(args, 'local_contrast_weight', 0.0) * local_contrast_loss
         + getattr(args, 'fft_highfreq_weight', 0.0) * fft_highfreq_loss
         + getattr(args, 'edge_highpass_weight', 0.0) * edge_highpass_loss
         + args.teacher_recon_weight * teacher_recon_loss
@@ -653,6 +684,7 @@ def compute_stage1_loss(
         'perceptual_loss': perceptual_loss,
         'laplacian_loss': laplacian_loss,
         'highpass_loss': highpass_loss,
+        'local_contrast_loss': local_contrast_loss,
         'fft_highfreq_loss': fft_highfreq_loss,
         'edge_highpass_loss': edge_highpass_loss,
         'teacher_recon_loss': teacher_recon_loss,
@@ -673,6 +705,7 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
         'perceptual_loss',
         'laplacian_loss',
         'highpass_loss',
+        'local_contrast_loss',
         'fft_highfreq_loss',
         'edge_highpass_loss',
         'teacher_recon_loss',
@@ -784,6 +817,8 @@ def main():
     parser.add_argument('--laplacian_weight', type=float, default=0.0)
     parser.add_argument('--highpass_weight', type=float, default=0.0)
     parser.add_argument('--highpass_kernel_size', type=int, default=9)
+    parser.add_argument('--local_contrast_weight', type=float, default=0.0)
+    parser.add_argument('--local_contrast_kernel_size', type=int, default=9)
     parser.add_argument('--fft_highfreq_weight', type=float, default=0.0)
     parser.add_argument('--fft_highfreq_min_radius', type=float, default=0.5)
     parser.add_argument('--edge_highpass_weight', type=float, default=0.0)
@@ -900,6 +935,11 @@ def main():
     perceptual_loss_fn = build_perceptual_loss(args, device)
     laplacian_loss_fn = LaplacianLoss().to(device) if args.laplacian_weight > 0 or args.teacher_laplacian_weight > 0 else None
     highpass_loss_fn = HighPassLoss(args.highpass_kernel_size).to(device) if args.highpass_weight > 0 or args.teacher_highpass_weight > 0 else None
+    local_contrast_loss_fn = (
+        LocalContrastLoss(args.local_contrast_kernel_size).to(device)
+        if args.local_contrast_weight > 0
+        else None
+    )
     fft_highfreq_loss_fn = (
         FFTHighFrequencyLoss(args.fft_highfreq_min_radius).to(device)
         if args.fft_highfreq_weight > 0
@@ -940,6 +980,8 @@ def main():
                     'laplacian_weight': args.laplacian_weight,
                     'highpass_weight': args.highpass_weight,
                     'highpass_kernel_size': args.highpass_kernel_size,
+                    'local_contrast_weight': args.local_contrast_weight,
+                    'local_contrast_kernel_size': args.local_contrast_kernel_size,
                     'fft_highfreq_weight': args.fft_highfreq_weight,
                     'fft_highfreq_min_radius': args.fft_highfreq_min_radius,
                     'edge_highpass_weight': args.edge_highpass_weight,
@@ -1015,6 +1057,7 @@ def main():
                     perceptual_loss_fn=perceptual_loss_fn,
                     laplacian_loss_fn=laplacian_loss_fn,
                     highpass_loss_fn=highpass_loss_fn,
+                    local_contrast_loss_fn=local_contrast_loss_fn,
                     fft_highfreq_loss_fn=fft_highfreq_loss_fn,
                     teacher_lowpass_loss_fn=teacher_lowpass_loss_fn,
                     edge_highpass_loss_fn=edge_highpass_loss_fn,
@@ -1040,6 +1083,7 @@ def main():
                         'perc': f'{log_values["perceptual_loss"]:.4f}',
                         'lap': f'{log_values["laplacian_loss"]:.4f}',
                         'hp': f'{log_values["highpass_loss"]:.4f}',
+                        'lc': f'{log_values["local_contrast_loss"]:.4f}',
                         'fft': f'{log_values["fft_highfreq_loss"]:.4f}',
                         'ehp': f'{log_values["edge_highpass_loss"]:.4f}',
                         'tlp': f'{log_values["teacher_lowpass_loss"]:.4f}',

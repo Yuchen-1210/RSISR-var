@@ -22,6 +22,7 @@ LOSS_TERMS = [
     ("perceptual_loss", "perceptual_weight"),
     ("laplacian_loss", "laplacian_weight"),
     ("highpass_loss", "highpass_weight"),
+    ("local_contrast_loss", "local_contrast_weight"),
     ("fft_highfreq_loss", "fft_highfreq_weight"),
     ("edge_highpass_loss", "edge_highpass_weight"),
     ("teacher_recon_loss", "teacher_recon_weight"),
@@ -104,6 +105,14 @@ EXPERIMENTS = [
         "label": "22 C2 decoder tail LoRA, sharpened teacher plus stronger mid-high FFT amplitude, rank 4",
         "kind": "decoder_lora",
         "dir": "22_c2_tailblock_lora_teacher_unsharp050_fftmid100_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
+    {
+        "id": "23_decoder_lora_localcontrast",
+        "label": "23 C2 decoder tail LoRA, mid-high FFT plus local contrast, rank 4",
+        "kind": "decoder_lora",
+        "dir": "23_c2_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_r4",
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
@@ -196,6 +205,7 @@ def weighted_terms(rows: list[dict], weights: dict[str, float]) -> dict[str, flo
         + terms["perceptual_loss_weighted"]
         + terms["laplacian_loss_weighted"]
         + terms["highpass_loss_weighted"]
+        + terms["local_contrast_loss_weighted"]
         + terms["fft_highfreq_loss_weighted"]
         + terms["edge_highpass_loss_weighted"]
         + terms["teacher_recon_loss_weighted"]
@@ -342,6 +352,7 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "20_decoder_lora_fftamp": "#ff7f00",
         "21_decoder_lora_fftamp_strong": "#a65628",
         "22_decoder_lora_fftmid_strong": "#f781bf",
+        "23_decoder_lora_localcontrast": "#999999",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -394,7 +405,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束，以及第 22 组中高频 FFT 幅值约束的走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束，以及第 23 组局部对比度约束的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -483,6 +494,13 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "23_decoder_lora_localcontrast":
+            lines.extend(
+                [
+                    "解释：第 23 组从同一个 C2 起点重新训练，保持第 22 组的冻结范围、LoRA target、sharpened teacher 和中高频 FFT 约束，同时加入局部对比度 loss。它用于判断模糊感是否来自局部纹理对比度被压低，而不仅是频谱能量不足。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -495,6 +513,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tailblock_lora_teacher_unsharp050_fftamp_r4",
         "C2_tailblock_lora_teacher_unsharp050_fftamp100_r4",
         "C2_tailblock_lora_teacher_unsharp050_fftmid100_r4",
+        "C2_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -523,6 +542,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "- 第 20 组用于验证 FFT 高频幅值 loss：保持第 17 组冻结范围和 LoRA target，只额外约束高频频谱幅值。最终 FFT/Grad/Lap 小幅高于第 17 组，但 PSNR/SSIM 没有提升；它是第 21 组之前的高频基线，不是彻底解决肉眼模糊的最终方案。",
             "- 第 21 组用于验证更强 FFT 高频幅值 loss：保持第 20 组设置，只把 FFT 高频幅值权重从 0.25 提高到 1.0。最终 FFT/Grad/Lap 继续高于第 20 组，但 PSNR/SSIM/MAE 略降；它是第 22 组之前的强 FFT 基线。",
             "- 第 22 组用于验证更宽的中高频 FFT 约束：保持第 21 组设置，只把 FFT 半径从 0.5 放宽到 0.35。最终 FFT/Grad/Lap 继续小幅高于第 21 组，但 PSNR/SSIM/MAE 继续略降；它是当前 Decoder LoRA 高频指标最高的版本，但仍然只是小幅 tradeoff。",
+            "- 第 23 组用于验证局部对比度 loss：保持第 22 组设置，同时约束 GT 与重建图的局部亮度标准差。它回答的是模糊感是否来自局部纹理对比度被压低。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
             "- 继续 decoder LoRA 仍然可以做，但不应只靠延长第 14 组；下一步如果继续做，应该改变细节约束或只做更保守的局部残差/锐化旁路，而不是扩大可训练范围。",
             "",
