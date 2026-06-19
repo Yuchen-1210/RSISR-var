@@ -132,6 +132,14 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
+    {
+        "id": "26_newcode_decoder_lora_localcontrast_r4",
+        "label": "26 C2 new-code plus decoder tail LoRA, mid-high FFT plus local contrast, rank 4",
+        "kind": "newcode_decoder_lora",
+        "dir": "26_c2_newcode_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
@@ -371,6 +379,7 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "23_decoder_lora_localcontrast": "#999999",
         "24_decoder_lora_localcontrast_resume_lowlr": "#66c2a5",
         "25_decoder_lora_localcontrast_r8": "#e7298a",
+        "26_newcode_decoder_lora_localcontrast_r4": "#1b9e77",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -423,7 +432,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束，以及第 23 组局部对比度约束的走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束、第 23 组局部对比度约束、第 24 组低学习率续训、第 25 组 rank=8，以及第 26 组新增 code + decoder tail LoRA 耦合训练的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -533,6 +542,13 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "26_newcode_decoder_lora_localcontrast_r4":
+            lines.extend(
+                [
+                    "解释：第 26 组从同一个 C2 起点重新训练，保持第 23 组的 loss、teacher 和 LoRA target，但不加 `--freeze_codebook`，因此新增 1024 个 code 行和 decoder tail LoRA 一起可训练；旧 4096 行仍由 mask/hook 和 step 后 restore 保持不漂移。它用于回答“decoder 是否必须和新增 code 一起适配”。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -548,6 +564,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_r4",
         "C2_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_resume_lowlr_r4",
         "C2_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_r8",
+        "C2_newcode_tailblock_lora_teacher_unsharp050_fftmid100_localcontrast_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -579,8 +596,9 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "- 第 23 组用于验证局部对比度 loss：保持第 22 组设置，同时约束 GT 与重建图的局部亮度标准差。它回答的是模糊感是否来自局部纹理对比度被压低。",
             "- 第 24 组用于验证“同一套第 23 组继续低学习率训练是否足够”。最终 FFT/Grad/Lap 继续上升，但 PSNR/MAE 变差，固定预览图仍然偏软；所以同一尾部 LoRA 继续堆 epoch 不能视为消除模糊。",
             "- 第 25 组用于验证“同一套 decoder 尾部 LoRA target 是否只是 rank 太小”。rank 从 4 提到 8 后，PSNR/MAE 只比第 24 组微幅好，FFT/Grad/Lap 反而略低，固定预览图没有明显变清晰；所以主要瓶颈不只是 tail-block LoRA rank。",
+            "- 第 26 组用于验证“新增 code 和 decoder tail LoRA 一起训练是否能解决 decoder 不认识新 code 的问题”。它的 PSNR/SSIM/MAE 是 23-26 中最好的一档，但 FFT/Grad/Lap 明显低于 23/24/25，也低于 C2 expanded-only；所以在当前 loss 下，耦合训练更偏向像素平滑解，而不是去模糊。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
-            "- 继续 decoder LoRA 仍然可以做，但不应只靠延长同一组 tail LoRA 或只加大 rank；下一步更合理的是改变 decoder 适配位置，或者做 codebook + decoder 的耦合小学习率实验。",
+            "- 继续 decoder LoRA 仍然可以做，但不应只靠延长同一组 tail LoRA、只加大 rank，或直接放开新增 code 一起训；下一步更合理的是改变 decoder 适配位置，尤其检查更靠近高分辨率细节生成的 block 是否能在不明显牺牲 FFT/Grad/Lap 的情况下改善固定图。",
             "",
             "## 文件",
             "",
