@@ -35,6 +35,15 @@ def parse_patch_nums(value: str) -> Tuple[int, ...]:
     return tuple(int(x) for x in value.replace('-', '_').split('_') if x)
 
 
+def parse_pattern_list(value) -> Tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (list, tuple)):
+        return tuple(str(item) for item in value if str(item))
+    normalized = str(value).replace(';', ',').replace('|', ',')
+    return tuple(item.strip() for item in normalized.split(',') if item.strip())
+
+
 def discover_images(root: Path) -> List[Path]:
     preferred = sorted(p for p in root.glob('*/images_png/*') if p.suffix.lower() in IMG_EXTENSIONS)
     if preferred:
@@ -86,13 +95,21 @@ def build_plain_vae(args, checkpoint_path: Path, vocab_size: int) -> Tuple[VQVAE
 
 def build_stage1_vae(args) -> Tuple[VQVAE, Dict]:
     vae, base_info = build_plain_vae(args, args.base_vae_ckpt, args.old_vocab_size)
+    checkpoint, state_dict = load_state_payload(args.ckpt)
+    checkpoint_args = checkpoint.get('args', {}) if isinstance(checkpoint, dict) else {}
+    target_include = parse_pattern_list(args.lora_target_include or checkpoint_args.get('lora_target_include', ''))
+    target_exclude = parse_pattern_list(args.lora_target_exclude or checkpoint_args.get('lora_target_exclude', ''))
+    lora_rank = args.lora_rank if args.lora_rank is not None else int(checkpoint_args.get('lora_rank', 16))
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else int(checkpoint_args.get('lora_alpha', lora_rank))
+    lora_dropout = args.lora_dropout if args.lora_dropout is not None else float(checkpoint_args.get('lora_dropout', 0.0))
     setup_report = vae.prepare_codebook_decoder_lora_stage1(
         args.kmeans_centers,
-        lora_rank=args.lora_rank,
-        lora_alpha=args.lora_alpha,
-        lora_dropout=args.lora_dropout,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        lora_target_include=target_include,
+        lora_target_exclude=target_exclude,
     )
-    checkpoint, state_dict = load_state_payload(args.ckpt)
     ret = vae.load_state_dict(state_dict, strict=True)
     return vae, {
         'checkpoint': checkpoint,
@@ -174,9 +191,11 @@ def main():
     parser.add_argument('--ch', type=int, default=160)
     parser.add_argument('--patch_nums', type=str, default='1_2_3_4_6_9_13_18_24_32')
     parser.add_argument('--share_quant_resi', type=int, default=4)
-    parser.add_argument('--lora_rank', type=int, default=16)
-    parser.add_argument('--lora_alpha', type=int, default=16)
-    parser.add_argument('--lora_dropout', type=float, default=0.0)
+    parser.add_argument('--lora_rank', type=int, default=None)
+    parser.add_argument('--lora_alpha', type=int, default=None)
+    parser.add_argument('--lora_dropout', type=float, default=None)
+    parser.add_argument('--lora_target_include', type=str, default='')
+    parser.add_argument('--lora_target_exclude', type=str, default='')
     parser.add_argument('--preview_images', type=int, default=4)
     args = parser.parse_args()
 

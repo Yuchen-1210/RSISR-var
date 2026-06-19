@@ -196,6 +196,17 @@ def load_vae(args):
     return vae
 
 
+def continuous_preserve_enabled(args) -> bool:
+    return any(
+        weight > 0
+        for weight in (
+            args.continuous_preserve_l1_weight,
+            args.continuous_preserve_sobel_weight,
+            args.continuous_preserve_highpass_weight,
+        )
+    )
+
+
 def teacher_detail_enabled(args) -> bool:
     return any(
         weight > 0
@@ -206,7 +217,7 @@ def teacher_detail_enabled(args) -> bool:
             args.teacher_laplacian_weight,
             args.teacher_highpass_weight,
         )
-    )
+    ) or continuous_preserve_enabled(args)
 
 
 def build_teacher_vae(args, device: torch.device) -> VQVAE:
@@ -240,6 +251,12 @@ def teacher_reconstruct(teacher: VQVAE, images: torch.Tensor, args) -> torch.Ten
         f = teacher.quant_conv(teacher.encoder(images))
         return teacher.decoder(teacher.post_quant_conv(f))
     raise ValueError(f'unsupported teacher_source: {args.teacher_source}')
+
+
+def student_continuous_reconstruct(vae: nn.Module, images: torch.Tensor) -> torch.Tensor:
+    model = unwrap_model(vae)
+    f = model.quant_conv(model.encoder(images))
+    return model.decoder(model.post_quant_conv(f))
 
 
 def gaussian_kernel(channels: int, kernel_size: int, sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -624,6 +641,8 @@ def compute_stage1_loss(
     teacher_lowpass_loss_fn: Optional[nn.Module] = None,
     edge_highpass_loss_fn: Optional[nn.Module] = None,
     teacher_recon: Optional[torch.Tensor] = None,
+    student_continuous_recon: Optional[torch.Tensor] = None,
+    teacher_continuous_recon: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     zero = recon.new_zeros(())
     if vq_loss.ndim > 0:
@@ -670,6 +689,27 @@ def compute_stage1_loss(
         teacher_sobel_loss = zero
         teacher_laplacian_loss = zero
         teacher_highpass_loss = zero
+    if student_continuous_recon is not None and teacher_continuous_recon is not None:
+        teacher_continuous_recon = teacher_continuous_recon.detach()
+        continuous_preserve_l1_loss = (
+            F.l1_loss(student_continuous_recon, teacher_continuous_recon)
+            if args.continuous_preserve_l1_weight > 0
+            else zero
+        )
+        continuous_preserve_sobel_loss = (
+            sobel_loss_fn(student_continuous_recon, teacher_continuous_recon)
+            if sobel_loss_fn is not None and args.continuous_preserve_sobel_weight > 0
+            else zero
+        )
+        continuous_preserve_highpass_loss = (
+            highpass_loss_fn(student_continuous_recon, teacher_continuous_recon)
+            if highpass_loss_fn is not None and args.continuous_preserve_highpass_weight > 0
+            else zero
+        )
+    else:
+        continuous_preserve_l1_loss = zero
+        continuous_preserve_sobel_loss = zero
+        continuous_preserve_highpass_loss = zero
     total_loss = (
         args.mse_weight * mse_loss
         + args.l1_weight * l1_loss
@@ -685,6 +725,9 @@ def compute_stage1_loss(
         + args.teacher_sobel_weight * teacher_sobel_loss
         + args.teacher_laplacian_weight * teacher_laplacian_loss
         + args.teacher_highpass_weight * teacher_highpass_loss
+        + args.continuous_preserve_l1_weight * continuous_preserve_l1_loss
+        + args.continuous_preserve_sobel_weight * continuous_preserve_sobel_loss
+        + args.continuous_preserve_highpass_weight * continuous_preserve_highpass_loss
         + args.vq_weight * vq_loss
     )
     return total_loss, {
@@ -703,6 +746,9 @@ def compute_stage1_loss(
         'teacher_sobel_loss': teacher_sobel_loss,
         'teacher_laplacian_loss': teacher_laplacian_loss,
         'teacher_highpass_loss': teacher_highpass_loss,
+        'continuous_preserve_l1_loss': continuous_preserve_l1_loss,
+        'continuous_preserve_sobel_loss': continuous_preserve_sobel_loss,
+        'continuous_preserve_highpass_loss': continuous_preserve_highpass_loss,
         'vq_loss': vq_loss,
     }
 
@@ -724,6 +770,9 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
         'teacher_sobel_loss',
         'teacher_laplacian_loss',
         'teacher_highpass_loss',
+        'continuous_preserve_l1_loss',
+        'continuous_preserve_sobel_loss',
+        'continuous_preserve_highpass_loss',
         'vq_loss',
     ]
     values = torch.stack([loss_dict[key].detach().float() for key in keys])
@@ -849,6 +898,24 @@ def main():
     parser.add_argument('--teacher_unsharp_strength', type=float, default=0.0)
     parser.add_argument('--teacher_unsharp_kernel_size', type=int, default=9)
     parser.add_argument(
+        '--continuous_preserve_l1_weight',
+        type=float,
+        default=0.0,
+        help='match the LoRA decoder continuous path against the frozen teacher continuous reconstruction',
+    )
+    parser.add_argument(
+        '--continuous_preserve_sobel_weight',
+        type=float,
+        default=0.0,
+        help='Sobel loss for preserving the LoRA decoder continuous path',
+    )
+    parser.add_argument(
+        '--continuous_preserve_highpass_weight',
+        type=float,
+        default=0.0,
+        help='high-pass loss for preserving the LoRA decoder continuous path',
+    )
+    parser.add_argument(
         '--teacher_source',
         choices=('expanded_quantized', 'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'),
         default='expanded_quantized',
@@ -948,10 +1015,18 @@ def main():
     teacher_vae = build_teacher_vae(args, device) if teacher_detail_enabled(args) else None
     vae, data_parallel_device_ids = maybe_wrap_data_parallel(vae, args, device)
     vae = maybe_wrap_ddp(vae, args, dist_info)
-    sobel_loss_fn = SobelGradientLoss().to(device) if args.sobel_weight > 0 or args.teacher_sobel_weight > 0 else None
+    sobel_loss_fn = (
+        SobelGradientLoss().to(device)
+        if args.sobel_weight > 0 or args.teacher_sobel_weight > 0 or args.continuous_preserve_sobel_weight > 0
+        else None
+    )
     perceptual_loss_fn = build_perceptual_loss(args, device)
     laplacian_loss_fn = LaplacianLoss().to(device) if args.laplacian_weight > 0 or args.teacher_laplacian_weight > 0 else None
-    highpass_loss_fn = HighPassLoss(args.highpass_kernel_size).to(device) if args.highpass_weight > 0 or args.teacher_highpass_weight > 0 else None
+    highpass_loss_fn = (
+        HighPassLoss(args.highpass_kernel_size).to(device)
+        if args.highpass_weight > 0 or args.teacher_highpass_weight > 0 or args.continuous_preserve_highpass_weight > 0
+        else None
+    )
     local_contrast_loss_fn = (
         LocalContrastLoss(args.local_contrast_kernel_size).to(device)
         if args.local_contrast_weight > 0
@@ -1019,6 +1094,10 @@ def main():
                     'teacher_unsharp_strength': args.teacher_unsharp_strength,
                     'teacher_unsharp_kernel_size': args.teacher_unsharp_kernel_size,
                     'teacher_source': args.teacher_source,
+                    'continuous_preserve_enabled': continuous_preserve_enabled(args),
+                    'continuous_preserve_l1_weight': args.continuous_preserve_l1_weight,
+                    'continuous_preserve_sobel_weight': args.continuous_preserve_sobel_weight,
+                    'continuous_preserve_highpass_weight': args.continuous_preserve_highpass_weight,
                     'vq_weight': args.vq_weight,
                 },
                 'preview_config': {
@@ -1057,15 +1136,24 @@ def main():
             amp_context = torch.autocast(device_type='cuda', dtype=amp_dtype) if use_amp else nullcontext()
             with amp_context:
                 teacher_recon = None
+                teacher_continuous_recon = None
                 if teacher_vae is not None:
                     with torch.no_grad():
-                        teacher_recon = teacher_reconstruct(teacher_vae, images, args)
+                        raw_teacher_recon = teacher_reconstruct(teacher_vae, images, args)
+                        if continuous_preserve_enabled(args):
+                            teacher_continuous_recon = raw_teacher_recon
+                        teacher_recon = raw_teacher_recon
                         teacher_recon = apply_unsharp_minus_one_to_one(
                             teacher_recon,
                             strength=args.teacher_unsharp_strength,
                             kernel_size=args.teacher_unsharp_kernel_size,
                         )
                 recon, _usages, vq_loss = vae(images)
+                student_continuous_recon = (
+                    student_continuous_reconstruct(vae, images)
+                    if continuous_preserve_enabled(args)
+                    else None
+                )
                 loss, loss_dict = compute_stage1_loss(
                     recon=recon,
                     target=images,
@@ -1080,6 +1168,8 @@ def main():
                     teacher_lowpass_loss_fn=teacher_lowpass_loss_fn,
                     edge_highpass_loss_fn=edge_highpass_loss_fn,
                     teacher_recon=teacher_recon,
+                    student_continuous_recon=student_continuous_recon,
+                    teacher_continuous_recon=teacher_continuous_recon,
                 )
             scaler.scale(loss).backward()
             if args.grad_clip > 0:
@@ -1106,6 +1196,9 @@ def main():
                         'ehp': f'{log_values["edge_highpass_loss"]:.4f}',
                         'tlp': f'{log_values["teacher_lowpass_loss"]:.4f}',
                         'thp': f'{log_values["teacher_highpass_loss"]:.4f}',
+                        'cpl1': f'{log_values["continuous_preserve_l1_loss"]:.4f}',
+                        'cps': f'{log_values["continuous_preserve_sobel_loss"]:.4f}',
+                        'cphp': f'{log_values["continuous_preserve_highpass_loss"]:.4f}',
                         'vq': f'{log_values["vq_loss"]:.4f}',
                     })
                     with loss_log_path.open('a') as handle:
