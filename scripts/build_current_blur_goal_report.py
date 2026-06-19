@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Build a compact comparison pack for the active VQ-VAE blur-reduction goal."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+
+ROOT = Path("results/codebook_expansion")
+BLUR_ROOT = ROOT / "blur_reduction_20260618"
+OUT_DIR = BLUR_ROOT / "00_current_blur_goal"
+
+
+MODELS = [
+    {
+        "id": "base_4096",
+        "label": "base 4096",
+        "highfreq": ROOT / "_organized_20260618/06_codebook_init_diagnostics/C2_highfreq_analysis/highfreq_summary.csv",
+        "model_key": "base_4096",
+        "eval": None,
+    },
+    {
+        "id": "C2_expanded_only",
+        "label": "C2 expanded only",
+        "highfreq": ROOT / "_organized_20260618/06_codebook_init_diagnostics/C2_highfreq_analysis/highfreq_summary.csv",
+        "model_key": "C2_residual_frest_scale_matched",
+        "eval": ROOT / "_organized_20260618/metrics_summary.json",
+    },
+    {
+        "id": "early_codebook_only",
+        "label": "early codebook-only",
+        "highfreq": ROOT / "c2_codebook_only_l1_sobel_vgg/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_codebook_only",
+        "eval": ROOT / "c2_codebook_only_l1_sobel_vgg/eval_recon_usage.json",
+    },
+    {
+        "id": "early_decoder_lora_newcode",
+        "label": "early decoder LoRA + new code",
+        "highfreq": ROOT / "c2_decoder_lora_l1_sobel_vgg_fixedpreview/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_decoder_lora",
+        "eval": ROOT / "c2_decoder_lora_l1_sobel_vgg_fixedpreview/eval_recon_usage.json",
+    },
+    {
+        "id": "10_codebook_only_long",
+        "label": "10 codebook-only long",
+        "highfreq": BLUR_ROOT / "10_c2_codebook_only_hfstrong_long/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_codebook_only_hfstrong_long",
+        "eval": BLUR_ROOT / "10_c2_codebook_only_hfstrong_long/eval_recon_usage.json",
+    },
+    {
+        "id": "14_decoder_tail_lora",
+        "label": "14 decoder tail LoRA",
+        "highfreq": BLUR_ROOT / "14_c2_tailblock_lora_teacher_unsharp025_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tailblock_lora_teacher_unsharp025_r4",
+        "eval": BLUR_ROOT / "14_c2_tailblock_lora_teacher_unsharp025_r4/eval_recon_usage.json",
+    },
+    {
+        "id": "31_decoder_tail2_hf",
+        "label": "31 tail-2 LoRA HF",
+        "highfreq": BLUR_ROOT / "31_c2_tail2block_lora_continuous_preserve_hf_r4_long/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_continuous_preserve_hf_r4_long",
+        "eval": BLUR_ROOT / "31_c2_tail2block_lora_continuous_preserve_hf_r4_long/eval_recon_usage.json",
+    },
+    {
+        "id": "34_decoder_tail2_hf_lowlr",
+        "label": "34 tail-2 LoRA HF lowlr",
+        "highfreq": BLUR_ROOT / "34_c2_tail2block_lora_continuous_preserve_hf_lowlr_resume/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_continuous_preserve_hf_lowlr_resume",
+        "eval": BLUR_ROOT / "34_c2_tail2block_lora_continuous_preserve_hf_lowlr_resume/eval_recon_usage.json",
+    },
+    {
+        "id": "36_decoder_tail2_hf_lowpass",
+        "label": "36 tail-2 HF lowpass",
+        "highfreq": BLUR_ROOT / "36_c2_tail2block_lora_hf_lowpass_guard_from34_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_hf_lowpass_guard_from34_r4",
+        "eval": BLUR_ROOT / "36_c2_tail2block_lora_hf_lowpass_guard_from34_r4/eval_recon_usage.json",
+    },
+    {
+        "id": "37_decoder_tail2_target_unsharp",
+        "label": "37 target-unsharp",
+        "highfreq": BLUR_ROOT / "37_c2_tail2block_lora_target_unsharp030_hf_from34_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_target_unsharp030_hf_from34_r4",
+        "eval": BLUR_ROOT / "37_c2_tail2block_lora_target_unsharp030_hf_from34_r4/eval_recon_usage.json",
+        "optional": True,
+    },
+]
+
+
+CSV_FIELDS = [
+    "id",
+    "label",
+    "model",
+    "psnr",
+    "ssim",
+    "mae",
+    "fft_high_freq_retention",
+    "grad_ratio_recon_over_orig",
+    "lap_var_ratio_recon_over_orig",
+    "new_hit_rate",
+    "active_new_codes",
+    "old_codebook_prefix_drift_max_abs",
+    "preview",
+    "ckpt",
+]
+
+
+def read_highfreq_row(path: Path, model_key: str) -> dict[str, str] | None:
+    if not path.is_file():
+        return None
+    with path.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    for row in rows:
+        if row.get("model") == model_key:
+            return row
+    return rows[0] if len(rows) == 1 else None
+
+
+def read_eval_usage(path: Path | None) -> dict[str, object]:
+    if path is None or not path.is_file():
+        return {}
+    payload = json.load(path.open())
+    if isinstance(payload, list):
+        return {}
+    usage = payload.get("usage", {}) if isinstance(payload, dict) else {}
+    load_info = payload.get("load_info", {}) if isinstance(payload, dict) else {}
+    return {
+        "new_hit_rate": usage.get("new_hit_rate"),
+        "active_new_codes": usage.get("active_new_codes"),
+        "old_codebook_prefix_drift_max_abs": load_info.get("old_codebook_prefix_drift_max_abs"),
+    }
+
+
+def build_rows() -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for spec in MODELS:
+        highfreq = read_highfreq_row(spec["highfreq"], spec["model_key"])
+        if highfreq is None:
+            if spec.get("optional"):
+                continue
+            raise FileNotFoundError(f"missing highfreq row for {spec['id']}: {spec['highfreq']}")
+        row = {
+            "id": spec["id"],
+            "label": spec["label"],
+            "model": highfreq.get("model", spec["model_key"]),
+            "psnr": highfreq.get("psnr", ""),
+            "ssim": highfreq.get("ssim", ""),
+            "mae": highfreq.get("mae", ""),
+            "fft_high_freq_retention": highfreq.get("fft_high_freq_retention", ""),
+            "grad_ratio_recon_over_orig": highfreq.get("grad_ratio_recon_over_orig", ""),
+            "lap_var_ratio_recon_over_orig": highfreq.get("lap_var_ratio_recon_over_orig", ""),
+            "preview": highfreq.get("preview", ""),
+            "ckpt": highfreq.get("ckpt", ""),
+        }
+        row.update(read_eval_usage(spec.get("eval")))
+        rows.append(row)
+    return rows
+
+
+def write_metric_csv(rows: list[dict[str, object]]) -> Path:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / "current_metric_summary.csv"
+    with out.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({field: row.get(field, "") for field in CSV_FIELDS})
+    return out
+
+
+def crop_original_row(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    half = height // 2
+    return image.crop((0, 0, width, half))
+
+
+def crop_recon_row(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    half = height // 2
+    return image.crop((0, half, width, height))
+
+
+def draw_label(draw: ImageDraw.ImageDraw, xy: tuple[int, int], text: str, fill: tuple[int, int, int]) -> None:
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 22)
+    except OSError:
+        font = ImageFont.load_default()
+    draw.text(xy, text, fill=fill, font=font)
+
+
+def build_visual(rows: list[dict[str, object]]) -> tuple[Path, Path]:
+    previews = []
+    for row in rows:
+        preview = Path(str(row.get("preview", "")))
+        if preview.is_file():
+            previews.append((row, preview))
+    if not previews:
+        raise FileNotFoundError("no preview images found")
+
+    first_image = Image.open(previews[0][1]).convert("RGB")
+    original = crop_original_row(first_image)
+    row_width, row_height = original.size
+    label_width = 360
+    header_height = 42
+    gap = 8
+    canvas = Image.new(
+        "RGB",
+        (label_width + row_width, header_height + (row_height + gap) * (len(previews) + 1)),
+        "white",
+    )
+    draw = ImageDraw.Draw(canvas)
+    draw_label(draw, (12, 10), "fixed originals", (0, 0, 0))
+    canvas.paste(original, (label_width, header_height))
+    y = header_height + row_height + gap
+
+    for row, preview_path in previews:
+        image = Image.open(preview_path).convert("RGB")
+        recon = crop_recon_row(image)
+        metrics = (
+            f"{row['label']}\n"
+            f"PSNR {float(row['psnr']):.3f} SSIM {float(row['ssim']):.4f}\n"
+            f"FFT {float(row['fft_high_freq_retention']):.3f} "
+            f"Grad {float(row['grad_ratio_recon_over_orig']):.3f} "
+            f"Lap {float(row['lap_var_ratio_recon_over_orig']):.3f}"
+        )
+        draw_label(draw, (12, y + 10), metrics, (0, 0, 0))
+        canvas.paste(recon, (label_width, y))
+        y += row_height + gap
+
+    full = OUT_DIR / "current_visual_recon_rows.png"
+    half = OUT_DIR / "current_visual_recon_rows_half.png"
+    canvas.save(full)
+    canvas.resize((canvas.width // 2, canvas.height // 2), Image.Resampling.LANCZOS).save(half)
+    return full, half
+
+
+def main() -> None:
+    rows = build_rows()
+    metric_csv = write_metric_csv(rows)
+    full, half = build_visual(rows)
+    print(
+        json.dumps(
+            {
+                "output_dir": str(OUT_DIR),
+                "metric_csv": str(metric_csv),
+                "visual_full": str(full),
+                "visual_half": str(half),
+                "models": [row["id"] for row in rows],
+            },
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
