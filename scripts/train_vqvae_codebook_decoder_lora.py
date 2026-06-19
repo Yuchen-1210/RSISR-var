@@ -207,7 +207,7 @@ def continuous_preserve_enabled(args) -> bool:
     )
 
 
-def teacher_detail_enabled(args) -> bool:
+def teacher_loss_enabled(args) -> bool:
     return any(
         weight > 0
         for weight in (
@@ -217,12 +217,17 @@ def teacher_detail_enabled(args) -> bool:
             args.teacher_laplacian_weight,
             args.teacher_highpass_weight,
         )
-    ) or continuous_preserve_enabled(args)
+    )
 
 
-def build_teacher_vae(args, device: torch.device) -> VQVAE:
+def resolve_continuous_preserve_teacher_source(args) -> str:
+    source = args.continuous_preserve_teacher_source
+    return args.teacher_source if source == 'same_as_teacher' else source
+
+
+def build_teacher_vae(args, device: torch.device, teacher_source: str) -> VQVAE:
     teacher = load_vae(args)
-    if args.teacher_source in {'expanded_quantized', 'expanded_continuous_quant_conv_post'}:
+    if teacher_source in {'expanded_quantized', 'expanded_continuous_quant_conv_post'}:
         centers_payload = torch.load(args.kmeans_centers, map_location='cpu')
         if torch.is_tensor(centers_payload):
             centers = centers_payload
@@ -243,14 +248,14 @@ def build_teacher_vae(args, device: torch.device) -> VQVAE:
     return teacher
 
 
-def teacher_reconstruct(teacher: VQVAE, images: torch.Tensor, args) -> torch.Tensor:
-    if args.teacher_source == 'expanded_quantized':
+def teacher_reconstruct(teacher: VQVAE, images: torch.Tensor, teacher_source: str) -> torch.Tensor:
+    if teacher_source == 'expanded_quantized':
         recon, _teacher_usages, _teacher_vq_loss = teacher(images)
         return recon
-    if args.teacher_source in {'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'}:
+    if teacher_source in {'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'}:
         f = teacher.quant_conv(teacher.encoder(images))
         return teacher.decoder(teacher.post_quant_conv(f))
-    raise ValueError(f'unsupported teacher_source: {args.teacher_source}')
+    raise ValueError(f'unsupported teacher_source: {teacher_source}')
 
 
 def student_continuous_reconstruct(vae: nn.Module, images: torch.Tensor) -> torch.Tensor:
@@ -921,6 +926,17 @@ def main():
         default='expanded_quantized',
         help='Reconstruction path used for teacher_* losses.',
     )
+    parser.add_argument(
+        '--continuous_preserve_teacher_source',
+        choices=(
+            'same_as_teacher',
+            'expanded_quantized',
+            'base_continuous_quant_conv_post',
+            'expanded_continuous_quant_conv_post',
+        ),
+        default='same_as_teacher',
+        help='Teacher path used only for continuous_preserve_* losses.',
+    )
     parser.add_argument('--vq_weight', type=float, default=1.0)
     parser.add_argument('--random_crop', action='store_true')
     parser.add_argument('--no_random_flip', action='store_true')
@@ -1012,7 +1028,15 @@ def main():
             with (args.output_dir / 'fixed_preview_paths.json').open('w') as handle:
                 json.dump([str(path) for path in fixed_preview_paths], handle, indent=2)
             save_image(denorm(fixed_preview_batch), args.output_dir / 'fixed_preview_originals.png', nrow=len(fixed_preview_paths))
-    teacher_vae = build_teacher_vae(args, device) if teacher_detail_enabled(args) else None
+    teacher_vae = build_teacher_vae(args, device, args.teacher_source) if teacher_loss_enabled(args) else None
+    continuous_teacher_source = resolve_continuous_preserve_teacher_source(args)
+    if continuous_preserve_enabled(args):
+        if teacher_vae is not None and continuous_teacher_source == args.teacher_source:
+            continuous_teacher_vae = teacher_vae
+        else:
+            continuous_teacher_vae = build_teacher_vae(args, device, continuous_teacher_source)
+    else:
+        continuous_teacher_vae = None
     vae, data_parallel_device_ids = maybe_wrap_data_parallel(vae, args, device)
     vae = maybe_wrap_ddp(vae, args, dist_info)
     sobel_loss_fn = (
@@ -1084,7 +1108,8 @@ def main():
                     'perceptual_layers': args.perceptual_layers,
                     'perceptual_layer_weights': args.perceptual_layer_weights,
                     'perceptual_resize': args.perceptual_resize,
-                    'teacher_enabled': teacher_vae is not None,
+                    'teacher_enabled': teacher_vae is not None or continuous_teacher_vae is not None,
+                    'teacher_loss_enabled': teacher_loss_enabled(args),
                     'teacher_recon_weight': args.teacher_recon_weight,
                     'teacher_lowpass_weight': args.teacher_lowpass_weight,
                     'teacher_lowpass_kernel_size': args.teacher_lowpass_kernel_size,
@@ -1095,6 +1120,7 @@ def main():
                     'teacher_unsharp_kernel_size': args.teacher_unsharp_kernel_size,
                     'teacher_source': args.teacher_source,
                     'continuous_preserve_enabled': continuous_preserve_enabled(args),
+                    'continuous_preserve_teacher_source': continuous_teacher_source,
                     'continuous_preserve_l1_weight': args.continuous_preserve_l1_weight,
                     'continuous_preserve_sobel_weight': args.continuous_preserve_sobel_weight,
                     'continuous_preserve_highpass_weight': args.continuous_preserve_highpass_weight,
@@ -1139,15 +1165,23 @@ def main():
                 teacher_continuous_recon = None
                 if teacher_vae is not None:
                     with torch.no_grad():
-                        raw_teacher_recon = teacher_reconstruct(teacher_vae, images, args)
-                        if continuous_preserve_enabled(args):
-                            teacher_continuous_recon = raw_teacher_recon
+                        raw_teacher_recon = teacher_reconstruct(teacher_vae, images, args.teacher_source)
                         teacher_recon = raw_teacher_recon
                         teacher_recon = apply_unsharp_minus_one_to_one(
                             teacher_recon,
                             strength=args.teacher_unsharp_strength,
                             kernel_size=args.teacher_unsharp_kernel_size,
                         )
+                if continuous_teacher_vae is not None:
+                    with torch.no_grad():
+                        if continuous_teacher_vae is teacher_vae and continuous_teacher_source == args.teacher_source:
+                            teacher_continuous_recon = raw_teacher_recon
+                        else:
+                            teacher_continuous_recon = teacher_reconstruct(
+                                continuous_teacher_vae,
+                                images,
+                                continuous_teacher_source,
+                            )
                 recon, _usages, vq_loss = vae(images)
                 student_continuous_recon = (
                     student_continuous_reconstruct(vae, images)

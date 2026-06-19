@@ -164,6 +164,22 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
+    {
+        "id": "30_decoder_lora_continuous_preserve",
+        "label": "30 C2 decoder tail LoRA with base continuous-path preserve, rank 4",
+        "kind": "decoder_lora_continuous_preserve",
+        "dir": "30_c2_tailblock_lora_continuous_preserve_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
+    {
+        "id": "31_tail2block_decoder_lora_continuous_preserve_hf",
+        "label": "31 C2 decoder tail-2-block LoRA with expanded-quantized HF teacher and base continuous-path preserve, rank 4",
+        "kind": "decoder_lora_continuous_preserve",
+        "dir": "31_c2_tail2block_lora_continuous_preserve_hf_r4_long",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
@@ -407,6 +423,8 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "27_tail2block_decoder_lora_localcontrast_r4": "#7570b3",
         "28_decoder_lora_basecontinuous_teacher_hf": "#d95f02",
         "29_decoder_lora_basecontinuous_teacher_hfonly": "#1f78b4",
+        "30_decoder_lora_continuous_preserve": "#b15928",
+        "31_tail2block_decoder_lora_continuous_preserve_hf": "#6a3d9a",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -459,7 +477,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束、第 23 组局部对比度约束、第 24 组低学习率续训、第 25 组 rank=8、第 26 组新增 code + decoder tail LoRA 耦合训练、第 27 组 tail-2-block target-position 诊断，以及第 28/29 组 base continuous teacher 诊断的走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束、第 23 组局部对比度约束、第 24 组低学习率续训、第 25 组 rank=8、第 26 组新增 code + decoder tail LoRA 耦合训练、第 27 组 tail-2-block target-position 诊断、第 28/29 组 base continuous teacher 诊断，以及第 30/31 组 continuous-path preserve 诊断的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -597,6 +615,20 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "30_decoder_lora_continuous_preserve":
+            lines.extend(
+                [
+                    "解释：第 30 组从同一个 C2 起点重新训练，冻结全部 codebook，只训练 decoder tail-block LoRA；它不再把 base continuous reconstruction 当作普通 teacher 目标，而是额外加入 continuous preserve loss，约束 LoRA 后的连续路径仍贴近 base 连续重建。它用于判断 decoder LoRA 变差是否来自连续路径被带偏。",
+                    "",
+                ]
+            )
+        if exp_id == "31_tail2block_decoder_lora_continuous_preserve_hf":
+            lines.extend(
+                [
+                    "解释：第 31 组从同一个 C2 起点重新训练，冻结全部 codebook，target 扩到最后两个 high-resolution block + conv_out。普通 teacher 仍用 C2 expanded quantized reconstruction 的锐化/高频目标，同时 continuous preserve teacher 独立使用 base continuous `quant_conv -> post_quant_conv` 路径。它用于判断能否同时保留第 24/27 组的高频指标，并避免早期 stage1 破坏连续路径。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -616,6 +648,8 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tail2block_lora_teacher_unsharp050_fftmid100_localcontrast_r4",
         "C2_tailblock_lora_basecontinuous_teacher_hf_r4",
         "C2_tailblock_lora_basecontinuous_teacher_hfonly_r4",
+        "C2_tailblock_lora_continuous_preserve_r4",
+        "C2_tail2block_lora_continuous_preserve_hf_r4_long",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -651,6 +685,8 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "- 第 27 组用于验证“第 23 组 LoRA target 是否太窄”。它把 target 扩到最后两个 high-resolution block 后，PSNR/MAE 比第 24 组略好，但 FFT/Grad/Lap 略低，固定图仍然偏软；所以简单扩大 high-resolution target 也不是质变方向。",
             "- 第 28 组把 teacher 换成 base 连续重建路径，并混入整图 teacher/L1 与高频项。它的 PSNR/SSIM 较好，但 FFT/Grad/Lap 低于 C2 expanded-only 和第 23/24/27 组，说明连续 teacher 混合整图约束后仍会把 decoder 推向平滑。",
             "- 第 29 组去掉第 28 组的整图 teacher reconstruction，改成 base continuous teacher 高频项为主。它比第 28 组高频略高，但仍远低于第 23/24/27 组；所以问题不只是整图 teacher 项，单纯 decoder tail LoRA 很难把量化路径恢复到 base continuous 的肉眼清晰度。",
+            "- 第 30 组第一次加入 continuous preserve。它证明可以让 decoder LoRA 不再破坏连续路径，但量化路径的高频指标基本回到 C2 expanded-only 附近，没有解决肉眼偏软。",
+            "- 第 31 组把第 27 组的高频/local-contrast 目标与第 30 组的 continuous preserve 合并，并把 target 放到最后两个 high-resolution block。它保住了 base continuous 路径，同时 FFT/Grad/Lap 接近第 24/27 组；但预览图仍然偏软，所以它是当前最干净的 decoder LoRA 诊断结果，不是最终视觉解决方案。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
             "- 继续 decoder LoRA 仍然可以做，但不应只靠延长同一组 tail LoRA、只加大 rank、直接放开新增 code 一起训，或简单扩大最后两个 high-resolution block；下一步需要更换目标形式，例如只学习显式高频残差/锐化旁路，或者先做 checkpoint sweep 找是否存在更早的视觉折中点。",
             "",
