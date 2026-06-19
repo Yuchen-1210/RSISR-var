@@ -209,26 +209,37 @@ def teacher_detail_enabled(args) -> bool:
     )
 
 
-def build_expanded_teacher(args, device: torch.device) -> VQVAE:
+def build_teacher_vae(args, device: torch.device) -> VQVAE:
     teacher = load_vae(args)
-    centers_payload = torch.load(args.kmeans_centers, map_location='cpu')
-    if torch.is_tensor(centers_payload):
-        centers = centers_payload
-    elif isinstance(centers_payload, dict):
-        for key in ('centers', 'cluster_centers', 'cluster_centers_', 'kmeans_centers', 'codebook_centers'):
-            centers = centers_payload.get(key)
-            if torch.is_tensor(centers):
-                break
+    if args.teacher_source in {'expanded_quantized', 'expanded_continuous_quant_conv_post'}:
+        centers_payload = torch.load(args.kmeans_centers, map_location='cpu')
+        if torch.is_tensor(centers_payload):
+            centers = centers_payload
+        elif isinstance(centers_payload, dict):
+            for key in ('centers', 'cluster_centers', 'cluster_centers_', 'kmeans_centers', 'codebook_centers'):
+                centers = centers_payload.get(key)
+                if torch.is_tensor(centers):
+                    break
+            else:
+                raise KeyError(f'could not find codebook centers tensor in {args.kmeans_centers}')
         else:
-            raise KeyError(f'could not find codebook centers tensor in {args.kmeans_centers}')
-    else:
-        raise TypeError(f'unsupported centers payload type: {type(centers_payload)!r}')
-    teacher.expand_codebook(centers, freeze_old=True)
+            raise TypeError(f'unsupported centers payload type: {type(centers_payload)!r}')
+        teacher.expand_codebook(centers, freeze_old=True)
     teacher.to(device)
     teacher.eval()
     for param in teacher.parameters():
         param.requires_grad_(False)
     return teacher
+
+
+def teacher_reconstruct(teacher: VQVAE, images: torch.Tensor, args) -> torch.Tensor:
+    if args.teacher_source == 'expanded_quantized':
+        recon, _teacher_usages, _teacher_vq_loss = teacher(images)
+        return recon
+    if args.teacher_source in {'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'}:
+        f = teacher.quant_conv(teacher.encoder(images))
+        return teacher.decoder(teacher.post_quant_conv(f))
+    raise ValueError(f'unsupported teacher_source: {args.teacher_source}')
 
 
 def gaussian_kernel(channels: int, kernel_size: int, sigma: float, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -837,6 +848,12 @@ def main():
     parser.add_argument('--teacher_highpass_weight', type=float, default=0.0)
     parser.add_argument('--teacher_unsharp_strength', type=float, default=0.0)
     parser.add_argument('--teacher_unsharp_kernel_size', type=int, default=9)
+    parser.add_argument(
+        '--teacher_source',
+        choices=('expanded_quantized', 'base_continuous_quant_conv_post', 'expanded_continuous_quant_conv_post'),
+        default='expanded_quantized',
+        help='Reconstruction path used for teacher_* losses.',
+    )
     parser.add_argument('--vq_weight', type=float, default=1.0)
     parser.add_argument('--random_crop', action='store_true')
     parser.add_argument('--no_random_flip', action='store_true')
@@ -928,7 +945,7 @@ def main():
             with (args.output_dir / 'fixed_preview_paths.json').open('w') as handle:
                 json.dump([str(path) for path in fixed_preview_paths], handle, indent=2)
             save_image(denorm(fixed_preview_batch), args.output_dir / 'fixed_preview_originals.png', nrow=len(fixed_preview_paths))
-    teacher_vae = build_expanded_teacher(args, device) if teacher_detail_enabled(args) else None
+    teacher_vae = build_teacher_vae(args, device) if teacher_detail_enabled(args) else None
     vae, data_parallel_device_ids = maybe_wrap_data_parallel(vae, args, device)
     vae = maybe_wrap_ddp(vae, args, dist_info)
     sobel_loss_fn = SobelGradientLoss().to(device) if args.sobel_weight > 0 or args.teacher_sobel_weight > 0 else None
@@ -1001,6 +1018,7 @@ def main():
                     'teacher_highpass_weight': args.teacher_highpass_weight,
                     'teacher_unsharp_strength': args.teacher_unsharp_strength,
                     'teacher_unsharp_kernel_size': args.teacher_unsharp_kernel_size,
+                    'teacher_source': args.teacher_source,
                     'vq_weight': args.vq_weight,
                 },
                 'preview_config': {
@@ -1041,7 +1059,7 @@ def main():
                 teacher_recon = None
                 if teacher_vae is not None:
                     with torch.no_grad():
-                        teacher_recon, _teacher_usages, _teacher_vq_loss = teacher_vae(images)
+                        teacher_recon = teacher_reconstruct(teacher_vae, images, args)
                         teacher_recon = apply_unsharp_minus_one_to_one(
                             teacher_recon,
                             strength=args.teacher_unsharp_strength,
