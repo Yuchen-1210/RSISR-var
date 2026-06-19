@@ -1025,6 +1025,56 @@ def move_optimizer_state_to_device(optimizer, device: torch.device):
                 state[key] = value.to(device=device)
 
 
+def adapt_resume_state_for_expanded_lora_targets(
+    model: nn.Module,
+    state_dict: Dict[str, torch.Tensor],
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
+    current_state = model.state_dict()
+    adapted: Dict[str, torch.Tensor] = {}
+    remapped_plain_conv_keys: List[Dict[str, str]] = []
+    ignored_source_keys: List[str] = []
+
+    for key, value in state_dict.items():
+        if key in current_state:
+            adapted[key] = value
+            continue
+        remapped = False
+        for suffix in ('.weight', '.bias'):
+            if key.endswith(suffix):
+                base_key = f'{key[:-len(suffix)]}.base_layer{suffix}'
+                if base_key in current_state and current_state[base_key].shape == value.shape:
+                    adapted[base_key] = value
+                    remapped_plain_conv_keys.append({'from': key, 'to': base_key})
+                    remapped = True
+                break
+        if not remapped:
+            ignored_source_keys.append(key)
+
+    initialized_current_keys = []
+    missing_non_lora_keys = []
+    for key, value in current_state.items():
+        if key in adapted:
+            continue
+        if '.lora_A.' in key or '.lora_B.' in key:
+            adapted[key] = value
+            initialized_current_keys.append(key)
+        else:
+            missing_non_lora_keys.append(key)
+
+    if missing_non_lora_keys:
+        preview = missing_non_lora_keys[:20]
+        raise RuntimeError(
+            'resume checkpoint is incompatible even after LoRA target adaptation; '
+            f'missing non-LoRA keys={preview}'
+        )
+
+    return adapted, {
+        'remapped_plain_conv_keys': remapped_plain_conv_keys,
+        'initialized_lora_keys': initialized_current_keys,
+        'ignored_source_keys': ignored_source_keys,
+    }
+
+
 def load_stage1_resume_checkpoint(vae: VQVAE, optimizer, args, device: torch.device) -> Dict[str, object]:
     if args.resume_stage1_ckpt is None:
         return {
@@ -1034,15 +1084,21 @@ def load_stage1_resume_checkpoint(vae: VQVAE, optimizer, args, device: torch.dev
             'optimizer_loaded': False,
             'source_global_step': 0,
             'source_epoch': 0,
+            'lora_target_adapted': False,
         }
 
     checkpoint = torch.load(args.resume_stage1_ckpt, map_location='cpu')
     state_dict = checkpoint.get('trainer', {}).get('vae_local')
     if state_dict is None:
         raise KeyError(f'could not find trainer.vae_local in resume checkpoint: {args.resume_stage1_ckpt}')
+    adaptation_info = {}
+    if args.resume_allow_lora_target_mismatch:
+        state_dict, adaptation_info = adapt_resume_state_for_expanded_lora_targets(vae, state_dict)
     ret = vae.load_state_dict(state_dict, strict=True)
     optimizer_loaded = False
     if args.resume_optimizer:
+        if args.resume_allow_lora_target_mismatch:
+            raise RuntimeError('--resume_optimizer is not supported with --resume_allow_lora_target_mismatch')
         if 'optimizer' not in checkpoint:
             raise KeyError(f'could not find optimizer state in resume checkpoint: {args.resume_stage1_ckpt}')
         optimizer.load_state_dict(checkpoint['optimizer'])
@@ -1060,6 +1116,8 @@ def load_stage1_resume_checkpoint(vae: VQVAE, optimizer, args, device: torch.dev
         'optimizer_loaded': optimizer_loaded,
         'source_global_step': int(checkpoint.get('global_step', 0)),
         'source_epoch': int(checkpoint.get('epoch', 0)),
+        'lora_target_adapted': bool(args.resume_allow_lora_target_mismatch),
+        'adaptation_info': adaptation_info,
     }
 
 
@@ -1193,6 +1251,11 @@ def main():
     parser.add_argument('--preview_manifest', type=Path, default=Path('results/codebook_expansion/_organized_20260618/fixed_preview_images.json'))
     parser.add_argument('--resume_stage1_ckpt', type=Path, default=None, help='strict-load an existing stage1 checkpoint after LoRA setup')
     parser.add_argument('--resume_optimizer', action='store_true', help='also restore optimizer state from --resume_stage1_ckpt')
+    parser.add_argument(
+        '--resume_allow_lora_target_mismatch',
+        action='store_true',
+        help='resume from a checkpoint with narrower LoRA targets by mapping plain Conv weights into new LoRA base_layer weights',
+    )
     parser.add_argument('--seed', type=int, default=0)
     args = parser.parse_args()
 
@@ -1516,6 +1579,16 @@ def main():
                     student_continuous_recon=student_continuous_recon,
                     teacher_continuous_recon=teacher_continuous_recon,
                 )
+                if not torch.isfinite(loss.detach()).all():
+                    bad_terms = {
+                        key: float(value.detach().float().item())
+                        for key, value in loss_dict.items()
+                        if value.numel() == 1 and not torch.isfinite(value.detach()).all()
+                    }
+                    raise RuntimeError(
+                        f'non-finite loss at step={global_step + 1}, epoch={epoch}; '
+                        f'bad_terms={bad_terms}'
+                    )
             scaler.scale(loss).backward()
             if args.grad_clip > 0:
                 scaler.unscale_(optimizer)

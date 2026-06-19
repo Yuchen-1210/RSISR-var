@@ -87,6 +87,22 @@ MODELS = [
         "eval": BLUR_ROOT / "37_c2_tail2block_lora_target_unsharp030_hf_from34_r4/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "39_tail2_stronger_hf_step10750",
+        "label": "39 tail-2 stronger HF step10750",
+        "highfreq": BLUR_ROOT / "39_c2_tail2block_lora_hf_lowpass_guard_from36_dp_r4/highfreq_eval_step10750/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_hf_lowpass_guard_from36_dp_r4_step10750",
+        "eval": BLUR_ROOT / "39_c2_tail2block_lora_hf_lowpass_guard_from36_dp_r4/eval_recon_usage_step10750.json",
+        "optional": True,
+    },
+    {
+        "id": "40_up4block_from36_fp32",
+        "label": "40 up4.block all LoRA",
+        "highfreq": BLUR_ROOT / "40_c2_up4block_lora_hf_lowpass_guard_from36_fp32_dp_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_up4block_lora_hf_lowpass_guard_from36_fp32_dp_r4",
+        "eval": BLUR_ROOT / "40_c2_up4block_lora_hf_lowpass_guard_from36_fp32_dp_r4/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
