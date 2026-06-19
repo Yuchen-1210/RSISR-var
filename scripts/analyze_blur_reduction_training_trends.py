@@ -222,6 +222,14 @@ EXPERIMENTS = [
         "setup": "stage1_setup.json",
         "eval": "highfreq_eval/highfreq_summary.csv",
     },
+    {
+        "id": "36_tail2block_decoder_lora_hf_lowpass_guard_from34",
+        "label": "36 C2 decoder tail-2-block LoRA resumed from 34, stronger HF target with low-pass teacher guard, rank 4",
+        "kind": "decoder_lora_continuous_preserve_resume",
+        "dir": "36_c2_tail2block_lora_hf_lowpass_guard_from34_r4",
+        "setup": "stage1_setup.json",
+        "eval": "highfreq_eval/highfreq_summary.csv",
+    },
 ]
 
 
@@ -484,6 +492,7 @@ def plot_loss(output_dir: Path, rolling_rows: list[dict]) -> None:
         "33_tail2block_decoder_lora_delta_residual_hf": "#a6cee3",
         "34_tail2block_decoder_lora_continuous_preserve_hf_lowlr_resume": "#b2df8a",
         "35_tail2block_decoder_lora_mild_unsharp_teacher_balance": "#cab2d6",
+        "36_tail2block_decoder_lora_hf_lowpass_guard_from34": "#ff7f00",
     }
     for exp_id, rows in by_exp.items():
         rows = sorted(rows, key=lambda item: int(item["end_step"]))
@@ -536,7 +545,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
     lines = [
         "# 训练趋势与 decoder LoRA 结论",
         "",
-        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束、第 23 组局部对比度约束、第 24 组低学习率续训、第 25 组 rank=8、第 26 组新增 code + decoder tail LoRA 耦合训练、第 27 组 tail-2-block target-position 诊断、第 28/29 组 base continuous teacher 诊断、第 30/31 组 continuous-path preserve 诊断、第 32 组 GT 高频强化诊断、第 33 组 residual 目标、第 34 组低学习率高频续训，以及第 35 组温和锐化 teacher 平衡诊断的走势和最终指标。",
+        "这个目录汇总 codebook-only、第 14 组 decoder LoRA、第 16 组低学习率续训、第 17 组更强锐化 teacher、第 18 组边缘加权 high-pass、第 19 组频率分离目标、第 20 组 FFT 高频幅值约束、第 21 组更强 FFT 高频幅值约束、第 22 组中高频 FFT 幅值约束、第 23 组局部对比度约束、第 24 组低学习率续训、第 25 组 rank=8、第 26 组新增 code + decoder tail LoRA 耦合训练、第 27 组 tail-2-block target-position 诊断、第 28/29 组 base continuous teacher 诊断、第 30/31 组 continuous-path preserve 诊断、第 32 组 GT 高频强化诊断、第 33 组 residual 目标、第 34 组低学习率高频续训、第 35 组温和锐化 teacher 平衡诊断，以及第 36 组低频保护高频续训的走势和最终指标。",
         "",
         "## 核心结论",
         "",
@@ -716,6 +725,15 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
                     "",
                 ]
             )
+        if exp_id == "36_tail2block_decoder_lora_hf_lowpass_guard_from34":
+            lines.extend(
+                [
+                    "解释：第 36 组严格从第 34 组 `stage1-last.pth` 续训，继续冻结全部 codebook，只训练同一组 decoder LoRA。它沿第 34 组继续强化 high-frequency/local-contrast/FFT，但额外加入 expanded quantized teacher 的 low-pass 约束，用于判断能否在继续提高清晰度统计时减少低频/色彩漂移。",
+                    "",
+                    "结论：第 36 组相比第 34 组只极小幅提高 FFT/Grad/Lap，PSNR/SSIM/MAE 基本持平；low-pass guard 没有明显改善第 34 组的 tradeoff，因此它更像第 34 组的等价延伸，不是新的主起点。",
+                    "",
+                ]
+            )
 
     key_models = [
         "C2_residual_frest_scale_matched",
@@ -741,6 +759,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
         "C2_tail2block_lora_delta_residual_hf_r4",
         "C2_tail2block_lora_continuous_preserve_hf_lowlr_resume",
         "C2_tail2block_lora_mild_unsharp_teacher_balance_r4",
+        "C2_tail2block_lora_hf_lowpass_guard_from34_r4",
         "14_last",
     ]
     lines.extend(["## 最终指标位置", ""])
@@ -782,6 +801,7 @@ def write_readme(output_dir: Path, loss_summary: list[dict], eval_rows: list[dic
             "- 第 33 组把训练目标改成显式 residual 高频补偿，但最终 FFT/Grad/Lap 低于第 31 组，也低于 C2 expanded-only；所以当前 residual 目标没有有效补回高频。",
             "- 第 34 组从第 31 组继续低学习率训练，并加强 high-frequency/local-contrast/FFT。它让 FFT/Grad/Lap 持续升高到当前 decoder LoRA 最高，但 PSNR/MAE 同步变差；它证明可以推高清晰度统计，但存在明显像素代价。",
             "- 第 35 组从第 31 组继续训练，但改成温和 unsharp teacher 和更强 continuous preserve。它的 PSNR/MAE 比第 34 组稳，也略好于第 31 组，但 FFT/Grad/Lap 低于第 31 组；所以第 35 组不是更好的去模糊方向，更像是退回像素保守解。",
+            "- 第 36 组从第 34 组继续训练，增加 low-pass teacher guard 后继续推高频。最终 FFT/Grad/Lap 只比第 34 组极小幅提高，PSNR/SSIM/MAE 基本持平；它不是明显优于第 34 组的新起点，更像第 34 组的等价延伸。",
             "- codebook-only 的 PSNR/MAE 略好，但 FFT/Grad/Lap 高频保留明显低于第 14 组；这解释了为什么它可能看起来更糊。",
             "- 继续 decoder LoRA 仍然可以做，但不应只靠延长同一组 tail LoRA、只加大 rank、直接放开新增 code 一起训，或简单扩大最后两个 high-resolution block；下一步需要更换目标形式，例如只学习显式高频残差/锐化旁路，或者先做 checkpoint sweep 找是否存在更早的视觉折中点。",
             "",
