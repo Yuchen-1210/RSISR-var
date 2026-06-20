@@ -159,6 +159,22 @@ MODELS = [
         "eval": BLUR_ROOT / "47_c2_alldecoder_lora_hf_lowpass_guard_from46_step10600_lowlr_r4/eval_recon_usage_step10700.json",
         "optional": True,
     },
+    {
+        "id": "50_alldecoder_single_gpu_step10600",
+        "label": "50 all-decoder singleGPU step10600",
+        "highfreq": BLUR_ROOT / "50_c2_alldecoder_lora_hf_lowpass_guard_from36_r4_single_gpu/checkpoint_eval_step10600_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_hf_lowpass_guard_from36_r4_single_gpu_step10600",
+        "eval": BLUR_ROOT / "50_c2_alldecoder_lora_hf_lowpass_guard_from36_r4_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "50_alldecoder_single_gpu_step10800",
+        "label": "50 all-decoder singleGPU step10800",
+        "highfreq": BLUR_ROOT / "50_c2_alldecoder_lora_hf_lowpass_guard_from36_r4_single_gpu/checkpoint_eval_step10800_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_hf_lowpass_guard_from36_r4_single_gpu_step10800",
+        "eval": BLUR_ROOT / "50_c2_alldecoder_lora_hf_lowpass_guard_from36_r4_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 

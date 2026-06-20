@@ -1005,6 +1005,116 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
     return {key: float(value.item()) for key, value in zip(keys, values)}
 
 
+def per_sample_mean_loss(pred: torch.Tensor, target: torch.Tensor, kind: str) -> torch.Tensor:
+    diff = pred.detach().float() - target.detach().float()
+    if kind == 'mse':
+        values = diff.square()
+    elif kind == 'l1':
+        values = diff.abs()
+    else:
+        raise ValueError(f'unsupported per-sample loss kind: {kind}')
+    return values.flatten(1).mean(dim=1)
+
+
+def build_loss_spike_record(
+    *,
+    attempted_step: int,
+    epoch: int,
+    paths: Sequence[str],
+    images: torch.Tensor,
+    recon: torch.Tensor,
+    loss_dict: Dict[str, torch.Tensor],
+    teacher_recon: Optional[torch.Tensor] = None,
+    student_continuous_recon: Optional[torch.Tensor] = None,
+    teacher_continuous_recon: Optional[torch.Tensor] = None,
+) -> Dict[str, object]:
+    recon_detached = recon.detach().float()
+    images_detached = images.detach().float()
+    per_mse = per_sample_mean_loss(recon_detached, images_detached, 'mse')
+    per_l1 = per_sample_mean_loss(recon_detached, images_detached, 'l1')
+    recon_flat = recon_detached.flatten(1)
+    image_flat = images_detached.flatten(1)
+    teacher_per_mse = None
+    teacher_per_l1 = None
+    if teacher_recon is not None:
+        teacher_detached = teacher_recon.detach().float()
+        teacher_per_mse = per_sample_mean_loss(recon_detached, teacher_detached, 'mse')
+        teacher_per_l1 = per_sample_mean_loss(recon_detached, teacher_detached, 'l1')
+    continuous_per_l1 = None
+    if student_continuous_recon is not None and teacher_continuous_recon is not None:
+        student_cont = student_continuous_recon.detach().float()
+        teacher_cont = teacher_continuous_recon.detach().float()
+        continuous_per_l1 = per_sample_mean_loss(student_cont, teacher_cont, 'l1')
+    records = []
+    for idx, path in enumerate(paths):
+        item = {
+            'index_in_batch': idx,
+            'path': str(path),
+            'mse': float(per_mse[idx].item()),
+            'l1': float(per_l1[idx].item()),
+            'recon_min': float(recon_flat[idx].min().item()),
+            'recon_max': float(recon_flat[idx].max().item()),
+            'recon_abs_max': float(recon_flat[idx].abs().max().item()),
+            'target_min': float(image_flat[idx].min().item()),
+            'target_max': float(image_flat[idx].max().item()),
+        }
+        if teacher_per_mse is not None and teacher_per_l1 is not None:
+            item['teacher_mse'] = float(teacher_per_mse[idx].item())
+            item['teacher_l1'] = float(teacher_per_l1[idx].item())
+        if continuous_per_l1 is not None:
+            item['continuous_preserve_l1'] = float(continuous_per_l1[idx].item())
+        records.append(item)
+
+    scalar_losses = {
+        key: float(value.detach().float().item())
+        for key, value in loss_dict.items()
+        if value.numel() == 1
+    }
+    return {
+        'attempted_step': attempted_step,
+        'epoch': epoch,
+        'batch_size': len(paths),
+        'losses': scalar_losses,
+        'per_sample': records,
+    }
+
+
+def write_loss_spike_diagnostic(
+    *,
+    args,
+    record: Dict[str, object],
+    images: torch.Tensor,
+    recon: torch.Tensor,
+    teacher_recon: Optional[torch.Tensor] = None,
+    student_continuous_recon: Optional[torch.Tensor] = None,
+    teacher_continuous_recon: Optional[torch.Tensor] = None,
+) -> Path:
+    spike_dir = args.loss_spike_dir or (args.output_dir / 'loss_spike_diagnostics')
+    spike_dir.mkdir(parents=True, exist_ok=True)
+    attempted_step = int(record['attempted_step'])
+    json_path = spike_dir / f'loss_spike_step_{attempted_step:07d}.json'
+    with json_path.open('w') as handle:
+        json.dump(record, handle, indent=2)
+    with (spike_dir / 'loss_spikes.jsonl').open('a') as handle:
+        handle.write(json.dumps(record) + '\n')
+
+    if args.loss_spike_save_images:
+        rows = [images.detach(), recon.detach()]
+        if teacher_recon is not None:
+            rows.append(teacher_recon.detach())
+        if student_continuous_recon is not None:
+            rows.append(student_continuous_recon.detach())
+        if teacher_continuous_recon is not None:
+            rows.append(teacher_continuous_recon.detach())
+        grid = torch.cat(rows, dim=0)
+        save_image(
+            denorm(grid),
+            spike_dir / f'loss_spike_step_{attempted_step:07d}.png',
+            nrow=images.shape[0],
+        )
+    return json_path
+
+
 def save_checkpoint(path: Path, vae: VQVAE, optimizer, args, report, global_step: int, epoch: int):
     path.parent.mkdir(parents=True, exist_ok=True)
     restore_frozen_codebook_prefix(vae)
@@ -1261,6 +1371,29 @@ def main():
         action='store_true',
         help='resume from a checkpoint with narrower LoRA targets by mapping plain Conv weights into new LoRA base_layer weights',
     )
+    parser.add_argument(
+        '--loss_spike_threshold',
+        type=float,
+        default=0.0,
+        help='when >0, write per-sample diagnostics if total loss exceeds this value before backward',
+    )
+    parser.add_argument(
+        '--loss_spike_action',
+        choices=('error', 'skip'),
+        default='error',
+        help='what to do after writing a loss spike diagnostic; default errors loudly',
+    )
+    parser.add_argument(
+        '--loss_spike_dir',
+        type=Path,
+        default=None,
+        help='directory for loss spike JSON/images; defaults to output_dir/loss_spike_diagnostics',
+    )
+    parser.add_argument(
+        '--loss_spike_save_images',
+        action='store_true',
+        help='also save original/reconstruction/teacher rows for spike batches',
+    )
     parser.add_argument('--seed', type=int, default=0)
     args = parser.parse_args()
 
@@ -1476,6 +1609,10 @@ def main():
                     'delta_fft_highfreq_min_radius': args.delta_fft_highfreq_min_radius,
                     'delta_magnitude_weight': args.delta_magnitude_weight,
                     'vq_weight': args.vq_weight,
+                    'loss_spike_threshold': args.loss_spike_threshold,
+                    'loss_spike_action': args.loss_spike_action,
+                    'loss_spike_dir': str(args.loss_spike_dir) if args.loss_spike_dir is not None else None,
+                    'loss_spike_save_images': args.loss_spike_save_images,
                 },
                 'preview_config': {
                     'preview_source': args.preview_source,
@@ -1508,7 +1645,7 @@ def main():
         vae.train()
         freeze_encoder(vae)
         pbar = tqdm(loader, desc=f'epoch {local_epoch + 1}/{args.epochs} (global {epoch})', disable=not is_main)
-        for images, _paths in pbar:
+        for images, paths in pbar:
             images = images.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             amp_context = torch.autocast(device_type='cuda', dtype=amp_dtype) if use_amp else nullcontext()
@@ -1594,6 +1731,44 @@ def main():
                     raise RuntimeError(
                         f'non-finite loss at step={global_step + 1}, epoch={epoch}; '
                         f'bad_terms={bad_terms}'
+                    )
+                attempted_step = global_step + 1
+                if args.loss_spike_threshold > 0 and float(loss.detach().float().item()) > args.loss_spike_threshold:
+                    if is_main:
+                        record = build_loss_spike_record(
+                            attempted_step=attempted_step,
+                            epoch=epoch,
+                            paths=paths,
+                            images=images,
+                            recon=recon,
+                            loss_dict=loss_dict,
+                            teacher_recon=teacher_recon,
+                            student_continuous_recon=student_continuous_recon,
+                            teacher_continuous_recon=teacher_continuous_recon,
+                        )
+                        spike_path = write_loss_spike_diagnostic(
+                            args=args,
+                            record=record,
+                            images=images,
+                            recon=recon,
+                            teacher_recon=teacher_recon,
+                            student_continuous_recon=student_continuous_recon,
+                            teacher_continuous_recon=teacher_continuous_recon,
+                        )
+                    else:
+                        spike_path = None
+                    restore_frozen_codebook_prefix(vae)
+                    if args.loss_spike_action == 'skip':
+                        optimizer.zero_grad(set_to_none=True)
+                        if is_main:
+                            pbar.write(
+                                f'skipped loss spike at attempted_step={attempted_step}; '
+                                f'loss={float(loss.detach().float().item()):.6f}; diagnostic={spike_path}'
+                            )
+                        continue
+                    raise RuntimeError(
+                        f'loss spike at attempted_step={attempted_step}, epoch={epoch}; '
+                        f'loss={float(loss.detach().float().item()):.6f}; diagnostic={spike_path}'
                     )
             scaler.scale(loss).backward()
             if args.grad_clip > 0:
