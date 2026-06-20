@@ -351,6 +351,30 @@ MODELS = [
         "eval": BLUR_ROOT / "59_c2_alldecoder_lora_midfft_from55_step11500_lr1e7_single_gpu/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "60_postquant_alldecoder_from57_step11900",
+        "label": "60 post-quant + all-decoder step11900",
+        "highfreq": BLUR_ROOT / "60_c2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu/checkpoint_eval_step11900_highfreq/highfreq_summary.csv",
+        "model_key": "C2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu_step11900",
+        "eval": BLUR_ROOT / "60_c2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "60_postquant_alldecoder_from57_step12000",
+        "label": "60 post-quant + all-decoder step12000",
+        "highfreq": BLUR_ROOT / "60_c2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu/checkpoint_eval_step12000_highfreq/highfreq_summary.csv",
+        "model_key": "C2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu_step12000",
+        "eval": BLUR_ROOT / "60_c2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "60_postquant_alldecoder_from57_step12100",
+        "label": "60 post-quant + all-decoder step12100",
+        "highfreq": BLUR_ROOT / "60_c2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu/checkpoint_eval_step12100_highfreq/highfreq_summary.csv",
+        "model_key": "C2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu_step12100",
+        "eval": BLUR_ROOT / "60_c2_postquant_alldecoder_lora_from57_step11800_lr5e8_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
