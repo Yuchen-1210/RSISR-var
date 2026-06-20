@@ -74,6 +74,22 @@ def freeze_encoder(model: nn.Module):
     unwrap_model(model).freeze_encoder()
 
 
+def set_decoder_lora_trainable(model: nn.Module, trainable: bool):
+    for name, param in unwrap_model(model).decoder.named_parameters():
+        if 'lora_' in name:
+            param.requires_grad_(trainable)
+
+
+def set_quant_resi_trainable(model: nn.Module, trainable: bool):
+    for param in unwrap_model(model).quantize.quant_resi.parameters():
+        param.requires_grad_(trainable)
+
+
+def set_post_quant_conv_trainable(model: nn.Module, trainable: bool):
+    for param in unwrap_model(model).post_quant_conv.parameters():
+        param.requires_grad_(trainable)
+
+
 def restore_frozen_codebook_prefix(model: nn.Module):
     unwrap_model(model).restore_frozen_codebook_prefix()
 
@@ -1261,6 +1277,9 @@ def main():
     parser.add_argument('--lora_dropout', type=float, default=0.0)
     parser.add_argument('--lora_target_include', type=str, default='')
     parser.add_argument('--lora_target_exclude', type=str, default='')
+    parser.add_argument('--freeze_decoder_lora', action='store_true', help='freeze injected decoder LoRA weights after loading them from a resume checkpoint')
+    parser.add_argument('--train_quant_resi', action='store_true', help='unfreeze quantize.quant_resi Phi modules; affects only the discrete quantized path')
+    parser.add_argument('--train_post_quant_conv', action='store_true', help='unfreeze post_quant_conv in addition to the selected LoRA/codebook parameters')
     parser.add_argument('--freeze_codebook', action='store_true', help='freeze all 5120 codebook rows and train decoder LoRA only')
     parser.add_argument(
         '--codebook_recon_grad',
@@ -1455,6 +1474,15 @@ def main():
     report['codebook_trainable'] = not args.freeze_codebook
     if args.freeze_codebook:
         vae.quantize.embedding.weight.requires_grad_(False)
+    if args.freeze_decoder_lora:
+        set_decoder_lora_trainable(vae, False)
+    if args.train_quant_resi:
+        set_quant_resi_trainable(vae, True)
+    if args.train_post_quant_conv:
+        set_post_quant_conv_trainable(vae, True)
+    report['freeze_decoder_lora'] = bool(args.freeze_decoder_lora)
+    report['train_quant_resi'] = bool(args.train_quant_resi)
+    report['train_post_quant_conv'] = bool(args.train_post_quant_conv)
     vae.to(device)
     vae.train()
     freeze_encoder(vae)
@@ -1568,6 +1596,9 @@ def main():
                 'num_trainable_parameters': sum(param.numel() for _, param in trainable),
                 'loss_config': {
                     'freeze_codebook': args.freeze_codebook,
+                    'freeze_decoder_lora': args.freeze_decoder_lora,
+                    'train_quant_resi': args.train_quant_resi,
+                    'train_post_quant_conv': args.train_post_quant_conv,
                     'codebook_recon_grad': args.codebook_recon_grad,
                     'mse_weight': args.mse_weight,
                     'l1_weight': args.l1_weight,
