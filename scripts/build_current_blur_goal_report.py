@@ -143,6 +143,22 @@ MODELS = [
         "eval": BLUR_ROOT / "45_c2_tail2block_lora_basecontinuous_delta_tiny_from36_r4/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "46_alldecoder_lora_step10600",
+        "label": "46 all-decoder step10600",
+        "highfreq": BLUR_ROOT / "46_c2_alldecoder_lora_hf_lowpass_guard_from36_r4/checkpoint_eval_step10600_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_hf_lowpass_guard_from36_r4_step10600",
+        "eval": BLUR_ROOT / "46_c2_alldecoder_lora_hf_lowpass_guard_from36_r4/eval_recon_usage_step10600.json",
+        "optional": True,
+    },
+    {
+        "id": "47_alldecoder_lowlr_step10700",
+        "label": "47 all-decoder lowlr step10700",
+        "highfreq": BLUR_ROOT / "47_c2_alldecoder_lora_hf_lowpass_guard_from46_step10600_lowlr_r4/checkpoint_eval_step10700_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_hf_lowpass_guard_from46_step10600_lowlr_r4_step10700",
+        "eval": BLUR_ROOT / "47_c2_alldecoder_lora_hf_lowpass_guard_from46_step10600_lowlr_r4/eval_recon_usage_step10700.json",
+        "optional": True,
+    },
 ]
 
 
