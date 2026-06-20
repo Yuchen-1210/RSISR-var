@@ -1360,6 +1360,12 @@ def main():
     parser.add_argument('--save_every', type=int, default=1000)
     parser.add_argument('--keep_checkpoints_every', type=int, default=0, help='also keep stage1-step-XXXXXXX.pth every N steps')
     parser.add_argument('--max_steps', type=int, default=0, help='stop after this many optimizer steps; 0 means run all epochs')
+    parser.add_argument(
+        '--max_new_steps',
+        type=int,
+        default=0,
+        help='stop after this many additional optimizer steps from the resume point; cannot be combined with --max_steps',
+    )
     parser.add_argument('--preview_every', type=int, default=500)
     parser.add_argument('--preview_images', type=int, default=4)
     parser.add_argument('--preview_source', choices=('fixed', 'train_batch'), default='fixed')
@@ -1396,6 +1402,8 @@ def main():
     )
     parser.add_argument('--seed', type=int, default=0)
     args = parser.parse_args()
+    if args.max_steps > 0 and args.max_new_steps > 0:
+        raise ValueError('--max_steps and --max_new_steps are mutually exclusive')
 
     dist_info = setup_distributed(args)
     device = dist_info['device']
@@ -1458,6 +1466,7 @@ def main():
     resume_info = load_stage1_resume_checkpoint(vae, optimizer, args, device)
     global_step = int(resume_info['source_global_step'])
     epoch_offset = int(resume_info['source_epoch'])
+    stop_step = global_step + args.max_new_steps if args.max_new_steps > 0 else args.max_steps
 
     fixed_preview_paths = []
     fixed_preview_batch = None
@@ -1629,6 +1638,7 @@ def main():
                     'data_parallel_device_ids': data_parallel_device_ids,
                 },
                 'resume_info': resume_info,
+                'stop_step': stop_step,
                 'args': {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
             }, handle, indent=2)
 
@@ -1644,7 +1654,11 @@ def main():
             sampler.set_epoch(epoch)
         vae.train()
         freeze_encoder(vae)
-        pbar = tqdm(loader, desc=f'epoch {local_epoch + 1}/{args.epochs} (global {epoch})', disable=not is_main)
+        pbar = tqdm(
+            loader,
+            desc=f'epoch {local_epoch + 1}/{args.epochs} (epoch {epoch}, step {global_step})',
+            disable=not is_main,
+        )
         for images, paths in pbar:
             images = images.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -1822,7 +1836,7 @@ def main():
                 save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch)
             if is_main and args.keep_checkpoints_every > 0 and global_step % args.keep_checkpoints_every == 0:
                 save_checkpoint(args.output_dir / f'stage1-step-{global_step:07d}.pth', vae, optimizer, args, report, global_step, epoch)
-            if args.max_steps > 0 and global_step >= args.max_steps:
+            if stop_step > 0 and global_step >= stop_step:
                 stop_training = True
                 break
         if stop_training:
