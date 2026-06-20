@@ -463,6 +463,38 @@ MODELS = [
         "eval": BLUR_ROOT / "64_c2_alldecoder_lora_vgg_delta_from57_step11800_lr1e7_single_gpu/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "65_alldecoder_rank16_from_c2_step400",
+        "label": "65 all-decoder rank16 from C2 step400",
+        "highfreq": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/checkpoint_eval_step400_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu_step400",
+        "eval": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "65_alldecoder_rank16_from_c2_step800",
+        "label": "65 all-decoder rank16 from C2 step800",
+        "highfreq": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/checkpoint_eval_step800_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu_step800",
+        "eval": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "65_alldecoder_rank16_from_c2_step1200",
+        "label": "65 all-decoder rank16 from C2 step1200",
+        "highfreq": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/checkpoint_eval_step1200_highfreq/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu_step1200",
+        "eval": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "65_alldecoder_rank16_from_c2_last",
+        "label": "65 all-decoder rank16 from C2 last",
+        "highfreq": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu",
+        "eval": BLUR_ROOT / "65_c2_alldecoder_lora_rank16_from_c2_lr5e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
