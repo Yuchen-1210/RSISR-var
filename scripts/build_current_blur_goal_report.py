@@ -119,6 +119,14 @@ MODELS = [
         "eval": BLUR_ROOT / "42_c2_tail2block_lora_hf_lowpass_guard_from36_lowlr_fp32_dp_r4/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "43_decoder_tail2_basecontinuous_distill",
+        "label": "43 base-cont distill",
+        "highfreq": BLUR_ROOT / "43_c2_tail2block_lora_basecontinuous_distill_from36_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_basecontinuous_distill_from36_r4",
+        "eval": BLUR_ROOT / "43_c2_tail2block_lora_basecontinuous_distill_from36_r4/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
