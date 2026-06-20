@@ -399,6 +399,30 @@ MODELS = [
         "eval": BLUR_ROOT / "61_c2_highpass_gan_alldecoder_lora_from57_step11800_lr1e7_single_gpu/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "62_highpass_gan_stronger_from61_step12200",
+        "label": "62 stronger high-pass GAN step12200",
+        "highfreq": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/checkpoint_eval_step12200_highfreq/highfreq_summary.csv",
+        "model_key": "C2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu_step12200",
+        "eval": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "62_highpass_gan_stronger_from61_step12300",
+        "label": "62 stronger high-pass GAN step12300",
+        "highfreq": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/checkpoint_eval_step12300_highfreq/highfreq_summary.csv",
+        "model_key": "C2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu_step12300",
+        "eval": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "62_highpass_gan_stronger_from61_step12400",
+        "label": "62 stronger high-pass GAN step12400",
+        "highfreq": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/checkpoint_eval_step12400_highfreq/highfreq_summary.csv",
+        "model_key": "C2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu_step12400",
+        "eval": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
