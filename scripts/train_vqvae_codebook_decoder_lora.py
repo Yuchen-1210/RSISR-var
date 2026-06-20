@@ -738,6 +738,77 @@ class EdgeWeightedHighPassLoss(nn.Module):
         return (diff * weight).sum() / (weight.sum() * diff.shape[1]).clamp_min(1e-12)
 
 
+class PatchDiscriminator(nn.Module):
+    def __init__(self, in_channels: int = 3, base_channels: int = 32):
+        super().__init__()
+        ch = int(base_channels)
+        layers: List[nn.Module] = [
+            nn.utils.spectral_norm(nn.Conv2d(in_channels, ch, kernel_size=4, stride=2, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.utils.spectral_norm(nn.Conv2d(ch, ch * 2, kernel_size=4, stride=2, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.utils.spectral_norm(nn.Conv2d(ch * 2, ch * 4, kernel_size=4, stride=2, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.utils.spectral_norm(nn.Conv2d(ch * 4, ch * 4, kernel_size=3, stride=1, padding=1)),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.utils.spectral_norm(nn.Conv2d(ch * 4, 1, kernel_size=3, stride=1, padding=1)),
+        ]
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x.float())
+
+
+def set_module_trainable(module: Optional[nn.Module], trainable: bool):
+    if module is None:
+        return
+    for param in module.parameters():
+        param.requires_grad_(trainable)
+
+
+def adversarial_enabled(args) -> bool:
+    return args.adv_weight > 0.0
+
+
+def build_adversarial_discriminator(args, device: torch.device) -> Optional[nn.Module]:
+    if not adversarial_enabled(args):
+        return None
+    discriminator = PatchDiscriminator(
+        in_channels=3,
+        base_channels=args.adv_base_channels,
+    )
+    return discriminator.to(device).train()
+
+
+def adversarial_highpass(x: torch.Tensor, kernel_size: int, scale: float) -> torch.Tensor:
+    if kernel_size < 3 or kernel_size % 2 == 0:
+        raise ValueError(f'adv_highpass_kernel_size must be an odd integer >= 3, got {kernel_size}')
+    x01 = (x.float() + 1.0) * 0.5
+    padding = kernel_size // 2
+    smooth = F.avg_pool2d(
+        F.pad(x01, (padding, padding, padding, padding), mode='reflect'),
+        kernel_size=kernel_size,
+        stride=1,
+    )
+    return ((x01 - smooth) * scale).clamp(-1.0, 1.0)
+
+
+def adversarial_input(x: torch.Tensor, args) -> torch.Tensor:
+    if args.adv_input == 'rgb':
+        return x.float().clamp(-1.0, 1.0)
+    if args.adv_input == 'highpass':
+        return adversarial_highpass(
+            x,
+            kernel_size=args.adv_highpass_kernel_size,
+            scale=args.adv_highpass_scale,
+        )
+    raise ValueError(f'unsupported adv_input: {args.adv_input}')
+
+
+def discriminator_hinge_loss(real_logits: torch.Tensor, fake_logits: torch.Tensor) -> torch.Tensor:
+    return F.relu(1.0 - real_logits).mean() + F.relu(1.0 + fake_logits).mean()
+
+
 class VGG16PerceptualLoss(nn.Module):
     def __init__(
         self,
@@ -981,6 +1052,10 @@ def compute_stage1_loss(
         'delta_local_contrast_loss': delta_local_contrast_loss,
         'delta_fft_highfreq_loss': delta_fft_highfreq_loss,
         'delta_magnitude_loss': delta_magnitude_loss,
+        'adv_g_loss': zero,
+        'adv_d_loss': zero,
+        'adv_real_logits': zero,
+        'adv_fake_logits': zero,
         'vq_loss': vq_loss,
     }
 
@@ -1012,6 +1087,10 @@ def loss_dict_to_log_values(loss_dict: Dict[str, torch.Tensor], dist_info: Dict[
         'delta_local_contrast_loss',
         'delta_fft_highfreq_loss',
         'delta_magnitude_loss',
+        'adv_g_loss',
+        'adv_d_loss',
+        'adv_real_logits',
+        'adv_fake_logits',
         'vq_loss',
     ]
     values = torch.stack([loss_dict[key].detach().float() for key in keys])
@@ -1131,17 +1210,32 @@ def write_loss_spike_diagnostic(
     return json_path
 
 
-def save_checkpoint(path: Path, vae: VQVAE, optimizer, args, report, global_step: int, epoch: int):
+def save_checkpoint(
+    path: Path,
+    vae: VQVAE,
+    optimizer,
+    args,
+    report,
+    global_step: int,
+    epoch: int,
+    discriminator: Optional[nn.Module] = None,
+    discriminator_optimizer=None,
+):
     path.parent.mkdir(parents=True, exist_ok=True)
     restore_frozen_codebook_prefix(vae)
-    torch.save({
+    payload = {
         'epoch': epoch,
         'global_step': global_step,
         'trainer': {'vae_local': unwrap_model(vae).state_dict()},
         'optimizer': optimizer.state_dict(),
         'stage1_report': report,
         'args': vars(args),
-    }, path)
+    }
+    if discriminator is not None:
+        payload['adversarial_discriminator'] = discriminator.state_dict()
+    if discriminator_optimizer is not None:
+        payload['adversarial_optimizer'] = discriminator_optimizer.state_dict()
+    torch.save(payload, path)
 
 
 def move_optimizer_state_to_device(optimizer, device: torch.device):
@@ -1247,6 +1341,45 @@ def load_stage1_resume_checkpoint(vae: VQVAE, optimizer, args, device: torch.dev
     }
 
 
+def load_adversarial_resume_checkpoint(
+    discriminator: Optional[nn.Module],
+    discriminator_optimizer,
+    args,
+    device: torch.device,
+) -> Dict[str, object]:
+    if discriminator is None or args.resume_stage1_ckpt is None:
+        return {
+            'loaded': False,
+            'optimizer_loaded': False,
+            'reason': 'disabled',
+        }
+
+    checkpoint = torch.load(args.resume_stage1_ckpt, map_location='cpu')
+    if 'adversarial_discriminator' not in checkpoint:
+        return {
+            'loaded': False,
+            'optimizer_loaded': False,
+            'reason': 'not_present',
+        }
+
+    discriminator.load_state_dict(checkpoint['adversarial_discriminator'])
+    optimizer_loaded = False
+    if args.resume_optimizer and discriminator_optimizer is not None:
+        if 'adversarial_optimizer' not in checkpoint:
+            raise KeyError(f'could not find adversarial optimizer state in resume checkpoint: {args.resume_stage1_ckpt}')
+        discriminator_optimizer.load_state_dict(checkpoint['adversarial_optimizer'])
+        move_optimizer_state_to_device(discriminator_optimizer, device)
+        for group in discriminator_optimizer.param_groups:
+            group['lr'] = args.adv_discriminator_lr
+        optimizer_loaded = True
+    discriminator.train()
+    return {
+        'loaded': True,
+        'optimizer_loaded': optimizer_loaded,
+        'source': str(args.resume_stage1_ckpt),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description='Stage-1 VQ-VAE tuning: frozen encoder, expanded codebook, decoder LoRA.')
     parser.add_argument('--data_root', type=Path, default=Path('/mnt/sata1/ssd2/yc/code/VARSR-f2clean/datasets/LoveDA/Train'))
@@ -1299,6 +1432,14 @@ def main():
     parser.add_argument('--edge_highpass_weight', type=float, default=0.0)
     parser.add_argument('--edge_highpass_gain', type=float, default=4.0)
     parser.add_argument('--edge_highpass_max_weight', type=float, default=8.0)
+    parser.add_argument('--adv_weight', type=float, default=0.0, help='generator weight for optional PatchGAN adversarial loss')
+    parser.add_argument('--adv_start_new_steps', type=int, default=0, help='start adversarial updates after this many new optimizer steps from resume')
+    parser.add_argument('--adv_discriminator_lr', type=float, default=1e-5)
+    parser.add_argument('--adv_discriminator_weight_decay', type=float, default=0.0)
+    parser.add_argument('--adv_base_channels', type=int, default=32)
+    parser.add_argument('--adv_input', choices=('highpass', 'rgb'), default='highpass')
+    parser.add_argument('--adv_highpass_kernel_size', type=int, default=9)
+    parser.add_argument('--adv_highpass_scale', type=float, default=4.0)
     parser.add_argument('--perceptual_weight', type=float, default=0.1)
     parser.add_argument('--perceptual_type', choices=('vgg16', 'none'), default='vgg16')
     parser.add_argument('--perceptual_layers', type=str, default='3_8_15')
@@ -1495,6 +1636,26 @@ def main():
     global_step = int(resume_info['source_global_step'])
     epoch_offset = int(resume_info['source_epoch'])
     stop_step = global_step + args.max_new_steps if args.max_new_steps > 0 else args.max_steps
+    if adversarial_enabled(args) and (dist_info['distributed'] or args.multi_gpu == 'data_parallel'):
+        raise RuntimeError('adversarial PatchGAN path is intentionally single-GPU only; use --multi_gpu none')
+    discriminator = build_adversarial_discriminator(args, device)
+    discriminator_optimizer = (
+        torch.optim.AdamW(
+            discriminator.parameters(),
+            lr=args.adv_discriminator_lr,
+            weight_decay=args.adv_discriminator_weight_decay,
+            betas=(0.5, 0.9),
+        )
+        if discriminator is not None
+        else None
+    )
+    adversarial_resume_info = load_adversarial_resume_checkpoint(
+        discriminator,
+        discriminator_optimizer,
+        args,
+        device,
+    )
+    adv_start_global_step = global_step + max(0, args.adv_start_new_steps)
 
     fixed_preview_paths = []
     fixed_preview_batch = None
@@ -1613,6 +1774,15 @@ def main():
                     'edge_highpass_weight': args.edge_highpass_weight,
                     'edge_highpass_gain': args.edge_highpass_gain,
                     'edge_highpass_max_weight': args.edge_highpass_max_weight,
+                    'adv_weight': args.adv_weight,
+                    'adv_start_new_steps': args.adv_start_new_steps,
+                    'adv_start_global_step': adv_start_global_step,
+                    'adv_discriminator_lr': args.adv_discriminator_lr,
+                    'adv_discriminator_weight_decay': args.adv_discriminator_weight_decay,
+                    'adv_base_channels': args.adv_base_channels,
+                    'adv_input': args.adv_input,
+                    'adv_highpass_kernel_size': args.adv_highpass_kernel_size,
+                    'adv_highpass_scale': args.adv_highpass_scale,
                     'perceptual_weight': args.perceptual_weight,
                     'perceptual_type': args.perceptual_type,
                     'perceptual_layers': args.perceptual_layers,
@@ -1668,6 +1838,12 @@ def main():
                     'world_size': int(dist_info['world_size']),
                     'data_parallel_device_ids': data_parallel_device_ids,
                 },
+                'adversarial_discriminator_trainable_parameters': (
+                    [name for name, _param in discriminator.named_parameters()]
+                    if discriminator is not None
+                    else []
+                ),
+                'adversarial_resume_info': adversarial_resume_info,
                 'resume_info': resume_info,
                 'stop_step': stop_step,
                 'args': {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
@@ -1767,6 +1943,15 @@ def main():
                     student_continuous_recon=student_continuous_recon,
                     teacher_continuous_recon=teacher_continuous_recon,
                 )
+                adv_active = discriminator is not None and global_step >= adv_start_global_step
+                if adv_active:
+                    set_module_trainable(discriminator, False)
+                    discriminator.train()
+                    fake_logits_for_generator = discriminator(adversarial_input(recon, args))
+                    adv_g_loss = -fake_logits_for_generator.mean()
+                    loss = loss + args.adv_weight * adv_g_loss
+                    loss_dict['total_loss'] = loss
+                    loss_dict['adv_g_loss'] = adv_g_loss
                 if not torch.isfinite(loss.detach()).all():
                     bad_terms = {
                         key: float(value.detach().float().item())
@@ -1823,6 +2008,29 @@ def main():
             scaler.update()
             restore_frozen_codebook_prefix(vae)
 
+            if discriminator is not None and discriminator_optimizer is not None and global_step >= adv_start_global_step:
+                set_module_trainable(discriminator, True)
+                discriminator.train()
+                discriminator_optimizer.zero_grad(set_to_none=True)
+                with amp_context:
+                    real_logits = discriminator(adversarial_input(images.detach(), args))
+                    fake_logits = discriminator(adversarial_input(recon.detach(), args))
+                    adv_d_loss = discriminator_hinge_loss(real_logits, fake_logits)
+                if not torch.isfinite(adv_d_loss.detach()).all():
+                    raise RuntimeError(
+                        f'non-finite adversarial discriminator loss at step={global_step + 1}, '
+                        f'loss={float(adv_d_loss.detach().float().item())}'
+                    )
+                scaler.scale(adv_d_loss).backward()
+                if args.grad_clip > 0:
+                    scaler.unscale_(discriminator_optimizer)
+                    torch.nn.utils.clip_grad_norm_(discriminator.parameters(), args.grad_clip)
+                scaler.step(discriminator_optimizer)
+                scaler.update()
+                loss_dict['adv_d_loss'] = adv_d_loss.detach()
+                loss_dict['adv_real_logits'] = real_logits.detach().float().mean()
+                loss_dict['adv_fake_logits'] = fake_logits.detach().float().mean()
+
             global_step += 1
             if args.log_every > 0 and global_step % args.log_every == 0:
                 log_values = loss_dict_to_log_values(loss_dict, dist_info)
@@ -1846,6 +2054,8 @@ def main():
                         'dlc': f'{log_values["delta_local_contrast_loss"]:.4f}',
                         'dfft': f'{log_values["delta_fft_highfreq_loss"]:.4f}',
                         'dmag': f'{log_values["delta_magnitude_loss"]:.4f}',
+                        'advg': f'{log_values["adv_g_loss"]:.4f}',
+                        'advd': f'{log_values["adv_d_loss"]:.4f}',
                         'vq': f'{log_values["vq_loss"]:.4f}',
                     })
                     with loss_log_path.open('a') as handle:
@@ -1864,9 +2074,29 @@ def main():
                 )
                 save_image(denorm(grid), preview_dir / f'step_{global_step:07d}.png', nrow=preview_nrow)
             if is_main and args.save_every > 0 and global_step % args.save_every == 0:
-                save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, epoch)
+                save_checkpoint(
+                    args.output_dir / 'stage1-last.pth',
+                    vae,
+                    optimizer,
+                    args,
+                    report,
+                    global_step,
+                    epoch,
+                    discriminator=discriminator,
+                    discriminator_optimizer=discriminator_optimizer,
+                )
             if is_main and args.keep_checkpoints_every > 0 and global_step % args.keep_checkpoints_every == 0:
-                save_checkpoint(args.output_dir / f'stage1-step-{global_step:07d}.pth', vae, optimizer, args, report, global_step, epoch)
+                save_checkpoint(
+                    args.output_dir / f'stage1-step-{global_step:07d}.pth',
+                    vae,
+                    optimizer,
+                    args,
+                    report,
+                    global_step,
+                    epoch,
+                    discriminator=discriminator,
+                    discriminator_optimizer=discriminator_optimizer,
+                )
             if stop_step > 0 and global_step >= stop_step:
                 stop_training = True
                 break
@@ -1875,7 +2105,17 @@ def main():
 
     if is_main:
         final_epoch = epoch if 'epoch' in locals() else epoch_offset
-        save_checkpoint(args.output_dir / 'stage1-last.pth', vae, optimizer, args, report, global_step, final_epoch)
+        save_checkpoint(
+            args.output_dir / 'stage1-last.pth',
+            vae,
+            optimizer,
+            args,
+            report,
+            global_step,
+            final_epoch,
+            discriminator=discriminator,
+            discriminator_optimizer=discriminator_optimizer,
+        )
     if writer is not None:
         writer.close()
     elapsed = (time.time() - start_time) / 3600.0
