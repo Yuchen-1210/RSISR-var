@@ -111,6 +111,14 @@ MODELS = [
         "eval": BLUR_ROOT / "41_c2_newcode_tail2_lora_recongrad_from36_r4/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "42_decoder_tail2_lowlr_fp32",
+        "label": "42 tail-2 lowlr fp32",
+        "highfreq": BLUR_ROOT / "42_c2_tail2block_lora_hf_lowpass_guard_from36_lowlr_fp32_dp_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_hf_lowpass_guard_from36_lowlr_fp32_dp_r4",
+        "eval": BLUR_ROOT / "42_c2_tail2block_lora_hf_lowpass_guard_from36_lowlr_fp32_dp_r4/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
