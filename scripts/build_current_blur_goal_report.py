@@ -127,6 +127,22 @@ MODELS = [
         "eval": BLUR_ROOT / "43_c2_tail2block_lora_basecontinuous_distill_from36_r4/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "44_decoder_tail2_basecontinuous_delta",
+        "label": "44 base-cont delta",
+        "highfreq": BLUR_ROOT / "44_c2_tail2block_lora_basecontinuous_delta_from36_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_basecontinuous_delta_from36_r4",
+        "eval": BLUR_ROOT / "44_c2_tail2block_lora_basecontinuous_delta_from36_r4/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "45_decoder_tail2_basecontinuous_delta_tiny",
+        "label": "45 base-cont delta tiny",
+        "highfreq": BLUR_ROOT / "45_c2_tail2block_lora_basecontinuous_delta_tiny_from36_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_tail2block_lora_basecontinuous_delta_tiny_from36_r4",
+        "eval": BLUR_ROOT / "45_c2_tail2block_lora_basecontinuous_delta_tiny_from36_r4/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
