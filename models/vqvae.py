@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .basic_vae import Decoder, Encoder
 from .quant import VectorQuantizer2
@@ -200,10 +201,71 @@ class VQVAE(nn.Module):
     def restore_frozen_codebook_prefix(self):
         self.quantize.restore_frozen_codebook_prefix()
 
+    def quantize_with_codebook_recon_grad(
+        self,
+        f_BChw: torch.Tensor,
+        ret_usages: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[List[float]], torch.Tensor]:
+        quantize = self.quantize
+        if f_BChw.dtype != torch.float32:
+            f_BChw = f_BChw.float()
+
+        B, C, H, W = f_BChw.shape
+        f_target = f_BChw.detach()
+        f_rest = f_target.clone()
+        f_hat = torch.zeros_like(f_target)
+        vocab_hit_V = torch.zeros(quantize.vocab_size, dtype=torch.float, device=f_BChw.device)
+        codebook_loss = f_BChw.new_zeros(())
+        commitment_loss = f_BChw.new_zeros(())
+        SN = len(quantize.v_patch_nums)
+
+        for si, pn in enumerate(quantize.v_patch_nums):
+            with torch.no_grad():
+                rest_NC = (
+                    F.interpolate(f_rest, size=(pn, pn), mode='area').permute(0, 2, 3, 1).reshape(-1, C)
+                    if si != SN - 1
+                    else f_rest.permute(0, 2, 3, 1).reshape(-1, C)
+                )
+                embedding_weight = quantize.embedding.weight.detach()
+                if quantize.using_znorm:
+                    idx_N = torch.argmax(
+                        F.normalize(rest_NC, dim=-1) @ F.normalize(embedding_weight.T, dim=0),
+                        dim=1,
+                    )
+                else:
+                    d_no_grad = torch.sum(rest_NC.square(), dim=1, keepdim=True) + torch.sum(
+                        embedding_weight.square(), dim=1, keepdim=False
+                    )
+                    d_no_grad.addmm_(rest_NC, embedding_weight.T, alpha=-2, beta=1)
+                    idx_N = torch.argmin(d_no_grad, dim=1)
+                if ret_usages:
+                    vocab_hit_V.add_(idx_N.bincount(minlength=quantize.vocab_size).float())
+
+            idx_Bhw = idx_N.view(B, pn, pn)
+            h_BChw = quantize.embedding(idx_Bhw).permute(0, 3, 1, 2).contiguous()
+            if si != SN - 1:
+                h_BChw = F.interpolate(h_BChw, size=(H, W), mode='bicubic').contiguous()
+            h_BChw = quantize.quant_resi[si / (SN - 1)](h_BChw)
+            f_hat = f_hat + h_BChw
+            f_rest = f_rest - h_BChw.detach()
+            codebook_loss = codebook_loss + F.mse_loss(f_hat, f_target)
+            commitment_loss = commitment_loss + F.mse_loss(f_hat.detach(), f_BChw).mul(quantize.beta)
+
+        vq_loss = (codebook_loss + commitment_loss) / SN
+        usages = None
+        if ret_usages:
+            margin = (f_BChw.numel() / f_BChw.shape[1]) / quantize.vocab_size * 0.08
+            usages = [(vocab_hit_V >= margin).float().mean().item() * 100]
+        return f_hat, usages, vq_loss
+
     # ===================== `forward` is only used in VAE training =====================
-    def forward(self, inp, ret_usages=False):   # -> rec_B3HW, idx_N, loss
+    def forward(self, inp, ret_usages=False, codebook_recon_grad: bool = False):   # -> rec_B3HW, idx_N, loss
         VectorQuantizer2.forward
-        f_hat, usages, vq_loss = self.quantize(self.quant_conv(self.encoder(inp)), ret_usages=ret_usages)
+        f = self.quant_conv(self.encoder(inp))
+        if codebook_recon_grad:
+            f_hat, usages, vq_loss = self.quantize_with_codebook_recon_grad(f, ret_usages=ret_usages)
+        else:
+            f_hat, usages, vq_loss = self.quantize(f, ret_usages=ret_usages)
         return self.decoder(self.post_quant_conv(f_hat)), usages, vq_loss
     # ===================== `forward` is only used in VAE training =====================
 

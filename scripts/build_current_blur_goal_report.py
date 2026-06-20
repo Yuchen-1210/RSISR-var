@@ -103,6 +103,14 @@ MODELS = [
         "eval": BLUR_ROOT / "40_c2_up4block_lora_hf_lowpass_guard_from36_fp32_dp_r4/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "41_newcode_tail2_recongrad",
+        "label": "41 new-code tail-2 recon-grad",
+        "highfreq": BLUR_ROOT / "41_c2_newcode_tail2_lora_recongrad_from36_r4/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_newcode_tail2_lora_recongrad_from36_r4",
+        "eval": BLUR_ROOT / "41_c2_newcode_tail2_lora_recongrad_from36_r4/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 

@@ -1152,6 +1152,11 @@ def main():
     parser.add_argument('--lora_target_include', type=str, default='')
     parser.add_argument('--lora_target_exclude', type=str, default='')
     parser.add_argument('--freeze_codebook', action='store_true', help='freeze all 5120 codebook rows and train decoder LoRA only')
+    parser.add_argument(
+        '--codebook_recon_grad',
+        action='store_true',
+        help='let reconstruction/high-frequency losses backpropagate through selected codebook embeddings; useful when new code rows are trainable',
+    )
     parser.add_argument('--mse_weight', type=float, default=0.0)
     parser.add_argument('--l1_weight', type=float, default=1.0)
     parser.add_argument('--sobel_weight', type=float, default=0.5)
@@ -1421,6 +1426,7 @@ def main():
                 'num_trainable_parameters': sum(param.numel() for _, param in trainable),
                 'loss_config': {
                     'freeze_codebook': args.freeze_codebook,
+                    'codebook_recon_grad': args.codebook_recon_grad,
                     'mse_weight': args.mse_weight,
                     'l1_weight': args.l1_weight,
                     'sobel_weight': args.sobel_weight,
@@ -1550,7 +1556,7 @@ def main():
                                 images,
                                 args.delta_teacher_source,
                             )
-                recon, _usages, vq_loss = vae(images)
+                recon, _usages, vq_loss = vae(images, codebook_recon_grad=args.codebook_recon_grad)
                 student_continuous_recon = (
                     student_continuous_reconstruct(vae, images)
                     if continuous_preserve_enabled(args)
