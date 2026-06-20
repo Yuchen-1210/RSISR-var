@@ -423,6 +423,46 @@ MODELS = [
         "eval": BLUR_ROOT / "62_c2_highpass_gan_stronger_from61_step12100_lr1e7_single_gpu/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "63_encoder_decoder_lora_from57_vq005_bs2_step11900",
+        "label": "63 encoder+decoder LoRA vq0.05 bs2 step11900",
+        "highfreq": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/checkpoint_eval_step11900_highfreq/highfreq_summary.csv",
+        "model_key": "C2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu_step11900",
+        "eval": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "63_encoder_decoder_lora_from57_vq005_bs2_step12000",
+        "label": "63 encoder+decoder LoRA vq0.05 bs2 step12000",
+        "highfreq": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/checkpoint_eval_step12000_highfreq/highfreq_summary.csv",
+        "model_key": "C2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu_step12000",
+        "eval": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "63_encoder_decoder_lora_from57_vq005_bs2_step12100",
+        "label": "63 encoder+decoder LoRA vq0.05 bs2 step12100",
+        "highfreq": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/checkpoint_eval_step12100_highfreq/highfreq_summary.csv",
+        "model_key": "C2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu_step12100",
+        "eval": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "63_encoder_decoder_lora_from57_vq005_bs2_last",
+        "label": "63 encoder+decoder LoRA vq0.05 bs2 last",
+        "highfreq": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu",
+        "eval": BLUR_ROOT / "63_c2_encoder_decoder_lora_from57_step11800_vq005_lr1e7_bs2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "64_alldecoder_vgg_delta_from57_last",
+        "label": "64 all-decoder VGG + delta-detail last",
+        "highfreq": BLUR_ROOT / "64_c2_alldecoder_lora_vgg_delta_from57_step11800_lr1e7_single_gpu/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_alldecoder_lora_vgg_delta_from57_step11800_lr1e7_single_gpu",
+        "eval": BLUR_ROOT / "64_c2_alldecoder_lora_vgg_delta_from57_step11800_lr1e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 

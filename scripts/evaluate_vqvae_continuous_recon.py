@@ -44,6 +44,14 @@ def parse_pattern_list(value) -> Tuple[str, ...]:
     return tuple(item.strip() for item in normalized.split(',') if item.strip())
 
 
+def parse_lora_parts(value: str) -> Tuple[str, ...]:
+    if value == 'decoder':
+        return ('decoder',)
+    if value == 'encoder_decoder':
+        return ('encoder', 'decoder')
+    raise ValueError(f'unsupported lora_parts={value!r}')
+
+
 def discover_images(root: Path) -> List[Path]:
     preferred = sorted(p for p in root.glob('*/images_png/*') if p.suffix.lower() in IMG_EXTENSIONS)
     if preferred:
@@ -102,11 +110,13 @@ def build_stage1_vae(args) -> Tuple[VQVAE, Dict]:
     lora_rank = args.lora_rank if args.lora_rank is not None else int(checkpoint_args.get('lora_rank', 16))
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else int(checkpoint_args.get('lora_alpha', lora_rank))
     lora_dropout = args.lora_dropout if args.lora_dropout is not None else float(checkpoint_args.get('lora_dropout', 0.0))
+    lora_parts = parse_lora_parts(args.lora_parts or checkpoint_args.get('lora_parts', 'decoder'))
     setup_report = vae.prepare_codebook_decoder_lora_stage1(
         args.kmeans_centers,
         lora_rank=lora_rank,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
+        lora_parts=lora_parts,
         lora_target_include=target_include,
         lora_target_exclude=target_exclude,
     )
@@ -194,6 +204,7 @@ def main():
     parser.add_argument('--lora_rank', type=int, default=None)
     parser.add_argument('--lora_alpha', type=int, default=None)
     parser.add_argument('--lora_dropout', type=float, default=None)
+    parser.add_argument('--lora_parts', choices=('decoder', 'encoder_decoder'), default=None)
     parser.add_argument('--lora_target_include', type=str, default='')
     parser.add_argument('--lora_target_exclude', type=str, default='')
     parser.add_argument('--preview_images', type=int, default=4)

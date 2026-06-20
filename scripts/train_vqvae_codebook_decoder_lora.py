@@ -80,6 +80,12 @@ def set_decoder_lora_trainable(model: nn.Module, trainable: bool):
             param.requires_grad_(trainable)
 
 
+def set_encoder_lora_trainable(model: nn.Module, trainable: bool):
+    for name, param in unwrap_model(model).encoder.named_parameters():
+        if 'lora_' in name:
+            param.requires_grad_(trainable)
+
+
 def set_quant_resi_trainable(model: nn.Module, trainable: bool):
     for param in unwrap_model(model).quantize.quant_resi.parameters():
         param.requires_grad_(trainable)
@@ -92,6 +98,14 @@ def set_post_quant_conv_trainable(model: nn.Module, trainable: bool):
 
 def restore_frozen_codebook_prefix(model: nn.Module):
     unwrap_model(model).restore_frozen_codebook_prefix()
+
+
+def parse_lora_parts(value: str) -> Tuple[str, ...]:
+    if value == 'decoder':
+        return ('decoder',)
+    if value == 'encoder_decoder':
+        return ('encoder', 'decoder')
+    raise ValueError(f'unsupported lora_parts={value!r}')
 
 
 def maybe_wrap_data_parallel(model: nn.Module, args, device: torch.device) -> Tuple[nn.Module, List[int]]:
@@ -396,6 +410,7 @@ def render_preview_grid(
     recon: torch.Tensor,
     fixed_preview_batch: Optional[torch.Tensor],
     preview_images: int,
+    freeze_encoder_after_preview: bool = True,
 ) -> torch.Tensor:
     if fixed_preview_batch is None:
         count = min(preview_images, images.shape[0])
@@ -406,7 +421,8 @@ def render_preview_grid(
     preview_recon, _usages, _vq_loss = vae(fixed_preview_batch)
     if was_training:
         vae.train()
-        freeze_encoder(vae)
+        if freeze_encoder_after_preview:
+            freeze_encoder(vae)
     return torch.cat([fixed_preview_batch, preview_recon], dim=0)
 
 
@@ -1408,8 +1424,15 @@ def main():
     parser.add_argument('--lora_rank', type=int, default=16)
     parser.add_argument('--lora_alpha', type=int, default=16)
     parser.add_argument('--lora_dropout', type=float, default=0.0)
+    parser.add_argument(
+        '--lora_parts',
+        choices=('decoder', 'encoder_decoder'),
+        default='decoder',
+        help='which VQ-VAE parts receive LoRA adapters; decoder preserves the original stage1 behavior',
+    )
     parser.add_argument('--lora_target_include', type=str, default='')
     parser.add_argument('--lora_target_exclude', type=str, default='')
+    parser.add_argument('--freeze_encoder_lora', action='store_true', help='freeze injected encoder LoRA weights after loading them from a resume checkpoint')
     parser.add_argument('--freeze_decoder_lora', action='store_true', help='freeze injected decoder LoRA weights after loading them from a resume checkpoint')
     parser.add_argument('--train_quant_resi', action='store_true', help='unfreeze quantize.quant_resi Phi modules; affects only the discrete quantized path')
     parser.add_argument('--train_post_quant_conv', action='store_true', help='unfreeze post_quant_conv in addition to the selected LoRA/codebook parameters')
@@ -1604,17 +1627,21 @@ def main():
     )
 
     vae = load_vae(args)
+    lora_parts = parse_lora_parts(args.lora_parts)
     report = vae.prepare_codebook_decoder_lora_stage1(
         args.kmeans_centers,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
+        lora_parts=lora_parts,
         lora_target_include=parse_pattern_list(args.lora_target_include),
         lora_target_exclude=parse_pattern_list(args.lora_target_exclude),
     )
     report['codebook_trainable'] = not args.freeze_codebook
     if args.freeze_codebook:
         vae.quantize.embedding.weight.requires_grad_(False)
+    if args.freeze_encoder_lora:
+        set_encoder_lora_trainable(vae, False)
     if args.freeze_decoder_lora:
         set_decoder_lora_trainable(vae, False)
     if args.train_quant_resi:
@@ -1626,7 +1653,9 @@ def main():
     report['train_post_quant_conv'] = bool(args.train_post_quant_conv)
     vae.to(device)
     vae.train()
-    freeze_encoder(vae)
+    train_encoder_lora = 'encoder' in lora_parts and not args.freeze_encoder_lora
+    if not train_encoder_lora:
+        freeze_encoder(vae)
 
     trainable = [(name, param) for name, param in vae.named_parameters() if param.requires_grad]
     if not trainable:
@@ -1756,7 +1785,9 @@ def main():
                 'trainable_parameters': [name for name, _ in trainable],
                 'num_trainable_parameters': sum(param.numel() for _, param in trainable),
                 'loss_config': {
+                    'lora_parts': args.lora_parts,
                     'freeze_codebook': args.freeze_codebook,
+                    'freeze_encoder_lora': args.freeze_encoder_lora,
                     'freeze_decoder_lora': args.freeze_decoder_lora,
                     'train_quant_resi': args.train_quant_resi,
                     'train_post_quant_conv': args.train_post_quant_conv,
@@ -1860,7 +1891,8 @@ def main():
         if sampler is not None:
             sampler.set_epoch(epoch)
         vae.train()
-        freeze_encoder(vae)
+        if not train_encoder_lora:
+            freeze_encoder(vae)
         pbar = tqdm(
             loader,
             desc=f'epoch {local_epoch + 1}/{args.epochs} (epoch {epoch}, step {global_step})',
@@ -2071,6 +2103,7 @@ def main():
                     recon=recon,
                     fixed_preview_batch=fixed_preview_batch,
                     preview_images=args.preview_images,
+                    freeze_encoder_after_preview=not train_encoder_lora,
                 )
                 save_image(denorm(grid), preview_dir / f'step_{global_step:07d}.png', nrow=preview_nrow)
             if is_main and args.save_every > 0 and global_step % args.save_every == 0:

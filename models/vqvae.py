@@ -171,6 +171,7 @@ class VQVAE(nn.Module):
         lora_rank: int = 16,
         lora_alpha: Optional[int] = None,
         lora_dropout: float = 0.0,
+        lora_parts: Sequence[str] = ('decoder',),
         adapter_name: str = 'stage1_decoder',
         lora_target_include: Optional[Sequence[str]] = None,
         lora_target_exclude: Optional[Sequence[str]] = None,
@@ -182,7 +183,7 @@ class VQVAE(nn.Module):
         self.quantize.embedding.weight.requires_grad_(True)
         self.freeze_encoder()
         injected = self.inject_lora_adapters(
-            parts=('decoder',),
+            parts=lora_parts,
             rank=lora_rank,
             alpha=lora_alpha,
             dropout=lora_dropout,
@@ -193,6 +194,7 @@ class VQVAE(nn.Module):
         return {
             'old_vocab_size': old_vocab_size,
             'new_vocab_size': new_vocab_size,
+            'lora_parts': list(lora_parts),
             'lora_targets': injected,
             'lora_target_include': list(lora_target_include or []),
             'lora_target_exclude': list(lora_target_exclude or []),
