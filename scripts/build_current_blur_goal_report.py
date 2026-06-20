@@ -559,6 +559,38 @@ MODELS = [
         "eval": BLUR_ROOT / "66_c2_alldecoder_lora_rank16_continue_from65_step1200_lr5e7_single_gpu/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "67_rank16_highpass_gan_from66_step3000",
+        "label": "67 rank16 HP-GAN step3000",
+        "highfreq": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/checkpoint_eval_step3000_highfreq/highfreq_summary.csv",
+        "model_key": "C2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu_step3000",
+        "eval": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "67_rank16_highpass_gan_from66_step3200",
+        "label": "67 rank16 HP-GAN step3200",
+        "highfreq": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/checkpoint_eval_step3200_highfreq/highfreq_summary.csv",
+        "model_key": "C2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu_step3200",
+        "eval": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "67_rank16_highpass_gan_from66_step3400",
+        "label": "67 rank16 HP-GAN step3400",
+        "highfreq": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/checkpoint_eval_step3400_highfreq/highfreq_summary.csv",
+        "model_key": "C2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu_step3400",
+        "eval": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "67_rank16_highpass_gan_from66_last",
+        "label": "67 rank16 HP-GAN last",
+        "highfreq": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu",
+        "eval": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
