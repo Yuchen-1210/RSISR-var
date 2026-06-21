@@ -782,6 +782,76 @@ def set_module_trainable(module: Optional[nn.Module], trainable: bool):
         param.requires_grad_(trainable)
 
 
+def optimizer_group_lr(args, group_name: str) -> float:
+    override = {
+        'codebook': args.codebook_lr,
+        'lora': args.lora_lr,
+        'quant_resi': args.quant_resi_lr,
+        'post_quant_conv': args.post_quant_conv_lr,
+    }.get(group_name, 0.0)
+    return float(override if override > 0 else args.lr)
+
+
+def classify_trainable_parameter(name: str) -> str:
+    if name == 'quantize.embedding.weight':
+        return 'codebook'
+    if name.startswith('quantize.quant_resi.'):
+        return 'quant_resi'
+    if name.startswith('post_quant_conv.'):
+        return 'post_quant_conv'
+    if '.lora_A.' in name or '.lora_B.' in name:
+        return 'lora'
+    return 'other'
+
+
+def build_optimizer_param_groups(trainable, args):
+    grouped: Dict[str, Dict[str, object]] = {}
+    for name, param in trainable:
+        group_name = classify_trainable_parameter(name)
+        group = grouped.setdefault(group_name, {'params': [], 'names': []})
+        group['params'].append(param)
+        group['names'].append(name)
+
+    param_groups = []
+    summary = []
+    ordered_group_names = ['codebook', 'lora', 'quant_resi', 'post_quant_conv', 'other']
+    for group_name in ordered_group_names:
+        group = grouped.get(group_name)
+        if not group:
+            continue
+        params = group['params']
+        names = group['names']
+        lr = optimizer_group_lr(args, group_name)
+        param_groups.append({
+            'params': params,
+            'lr': lr,
+            'weight_decay': args.weight_decay,
+            'group_name': group_name,
+        })
+        summary.append({
+            'group_name': group_name,
+            'lr': lr,
+            'weight_decay': args.weight_decay,
+            'num_tensors': len(names),
+            'num_parameters': int(sum(param.numel() for param in params)),
+            'parameters': list(names),
+        })
+    return param_groups, summary
+
+
+def reapply_optimizer_group_lrs(optimizer, args, fallback_group_names=None):
+    fallback_group_names = fallback_group_names or []
+    for idx, group in enumerate(optimizer.param_groups):
+        group_name = group.get('group_name')
+        if group_name is None and idx < len(fallback_group_names):
+            group_name = fallback_group_names[idx]
+        if group_name is None:
+            group_name = 'other'
+        group['group_name'] = group_name
+        group['lr'] = optimizer_group_lr(args, group_name)
+        group['weight_decay'] = args.weight_decay
+
+
 def adversarial_enabled(args) -> bool:
     return args.adv_weight > 0.0
 
@@ -1337,10 +1407,10 @@ def load_stage1_resume_checkpoint(vae: VQVAE, optimizer, args, device: torch.dev
             raise RuntimeError('--resume_optimizer is not supported with --resume_allow_lora_target_mismatch')
         if 'optimizer' not in checkpoint:
             raise KeyError(f'could not find optimizer state in resume checkpoint: {args.resume_stage1_ckpt}')
+        fallback_group_names = [group.get('group_name') for group in optimizer.param_groups]
         optimizer.load_state_dict(checkpoint['optimizer'])
         move_optimizer_state_to_device(optimizer, device)
-        for group in optimizer.param_groups:
-            group['lr'] = args.lr
+        reapply_optimizer_group_lrs(optimizer, args, fallback_group_names)
         optimizer_loaded = True
     restore_frozen_codebook_prefix(vae)
     return {
@@ -1407,6 +1477,10 @@ def main():
     parser.add_argument('--num_workers', type=int, default=4)
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--lr', type=float, default=1e-4)
+    parser.add_argument('--codebook_lr', type=float, default=0.0, help='optional LR for quantize.embedding.weight; <=0 uses --lr')
+    parser.add_argument('--lora_lr', type=float, default=0.0, help='optional LR for LoRA tensors; <=0 uses --lr')
+    parser.add_argument('--quant_resi_lr', type=float, default=0.0, help='optional LR for quantize.quant_resi; <=0 uses --lr')
+    parser.add_argument('--post_quant_conv_lr', type=float, default=0.0, help='optional LR for post_quant_conv; <=0 uses --lr')
     parser.add_argument('--weight_decay', type=float, default=0.0)
     parser.add_argument('--grad_clip', type=float, default=1.0)
     parser.add_argument('--amp', choices=('none', 'fp16', 'bf16'), default='fp16')
@@ -1660,7 +1734,8 @@ def main():
     trainable = [(name, param) for name, param in vae.named_parameters() if param.requires_grad]
     if not trainable:
         raise RuntimeError('no trainable parameters found after stage1 setup')
-    optimizer = torch.optim.AdamW([param for _, param in trainable], lr=args.lr, weight_decay=args.weight_decay)
+    optimizer_param_groups, optimizer_group_summary = build_optimizer_param_groups(trainable, args)
+    optimizer = torch.optim.AdamW(optimizer_param_groups, lr=args.lr, weight_decay=args.weight_decay)
     resume_info = load_stage1_resume_checkpoint(vae, optimizer, args, device)
     global_step = int(resume_info['source_global_step'])
     epoch_offset = int(resume_info['source_epoch'])
@@ -1784,8 +1859,14 @@ def main():
                 'report': report,
                 'trainable_parameters': [name for name, _ in trainable],
                 'num_trainable_parameters': sum(param.numel() for _, param in trainable),
+                'optimizer_param_groups': optimizer_group_summary,
                 'loss_config': {
                     'lora_parts': args.lora_parts,
+                    'lr': args.lr,
+                    'codebook_lr': args.codebook_lr,
+                    'lora_lr': args.lora_lr,
+                    'quant_resi_lr': args.quant_resi_lr,
+                    'post_quant_conv_lr': args.post_quant_conv_lr,
                     'freeze_codebook': args.freeze_codebook,
                     'freeze_encoder_lora': args.freeze_encoder_lora,
                     'freeze_decoder_lora': args.freeze_decoder_lora,

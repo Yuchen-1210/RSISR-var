@@ -591,6 +591,38 @@ MODELS = [
         "eval": BLUR_ROOT / "67_c2_rank16_highpass_gan_from66_step2800_lr2e7_single_gpu/eval_recon_usage.json",
         "optional": True,
     },
+    {
+        "id": "68_newcode_recongrad_rank16_splitlr_step400",
+        "label": "68 new-code + r16 splitLR step400",
+        "highfreq": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/checkpoint_eval_step400_highfreq/highfreq_summary.csv",
+        "model_key": "C2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu_step400",
+        "eval": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "68_newcode_recongrad_rank16_splitlr_step800",
+        "label": "68 new-code + r16 splitLR step800",
+        "highfreq": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/checkpoint_eval_step800_highfreq/highfreq_summary.csv",
+        "model_key": "C2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu_step800",
+        "eval": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "68_newcode_recongrad_rank16_splitlr_step1200",
+        "label": "68 new-code + r16 splitLR step1200",
+        "highfreq": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/checkpoint_eval_step1200_highfreq/highfreq_summary.csv",
+        "model_key": "C2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu_step1200",
+        "eval": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
+    {
+        "id": "68_newcode_recongrad_rank16_splitlr_last",
+        "label": "68 new-code + r16 splitLR last",
+        "highfreq": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/highfreq_eval/highfreq_summary.csv",
+        "model_key": "C2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu",
+        "eval": BLUR_ROOT / "68_c2_newcode_recongrad_rank16_splitlr_from_c2_single_gpu/eval_recon_usage.json",
+        "optional": True,
+    },
 ]
 
 
